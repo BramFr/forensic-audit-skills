@@ -1,6 +1,7 @@
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -9,33 +10,27 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import (
-    parse_qs,
-    parse_qsl,
-    unquote,
-    urlencode,
-    urljoin,
-    urlparse,
-    urlsplit,
-    urlunsplit,
-)
+from urllib.parse import parse_qs, parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
-with contextlib.redirect_stdout(sys.stderr):
-    import primp
-    import pymupdf
-    import pymupdf4llm
-    import trafilatura
-    from curl_cffi import CurlOpt, requests as curl_requests
-    from ddgs import DDGS
-    from ddgs.exceptions import DDGSException
-    from fastmcp import FastMCP
-    from lxml import html as lxml_html
-    from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+_SELF_DIR = str(Path(__file__).resolve().parent)
+if _SELF_DIR not in sys.path:
+    sys.path.insert(0, _SELF_DIR)
+import evidence_cache  # noqa: E402
+
+if not (__name__ == "__main__" and len(sys.argv) > 1):
+    with contextlib.redirect_stdout(sys.stderr):
+        from fastmcp import Context, FastMCP
+        from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
+else:
+    FastMCP, Context, BaseModel, AliasChoices, ConfigDict, Field, model_validator = (
+        evidence_cache.cli_mcp_stubs()
+    )
 
 mcp = FastMCP("web-search")
 
 _MAX_CACHE_ENTRIES = 128
 _SESSION_SENT_BLOCKS: dict[str, set[str]] = {}
+_SKIP_MEM_CACHE: set[tuple[str, int]] = set()
 _SQLITE_CONNS: dict[str, sqlite3.Connection] = {}
 
 
@@ -44,30 +39,49 @@ def _get_sqlite_conn() -> sqlite3.Connection | None:
         "WEB_SEARCH_CACHE_DB",
         str(Path(__file__).resolve().parent / ".cache" / "web_search_cache.sqlite3"),
     )
-    conn = _SQLITE_CONNS.get(db_path_str)
-    if conn is not None:
-        return conn
-    try:
-        db_path = Path(db_path_str)
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=NORMAL;")
-        conn.execute("PRAGMA busy_timeout=5000;")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS http_cache ("
-            "norm_url TEXT PRIMARY KEY, include_code INTEGER, markdown_body TEXT, "
-            "etag TEXT, last_modified TEXT, fetched_at REAL, expires_at REAL)"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS search_cache ("
-            "norm_query TEXT PRIMARY KEY, output TEXT, fetched_at REAL, expires_at REAL)"
-        )
-        conn.commit()
-        _SQLITE_CONNS[db_path_str] = conn
-        return conn
-    except Exception:
-        return None
+    with evidence_cache.DB_LOCK:
+        conn = _SQLITE_CONNS.get(db_path_str)
+        if conn is not None:
+            return conn
+        try:
+            db_path = Path(db_path_str)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(db_path), timeout=5.0, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
+            conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS http_cache ("
+                "norm_url TEXT NOT NULL, include_code INTEGER NOT NULL, markdown_body TEXT, "
+                "etag TEXT, last_modified TEXT, fetched_at REAL, expires_at REAL, "
+                "PRIMARY KEY (norm_url, include_code))"
+            )
+            cols_info = conn.execute("PRAGMA table_info(http_cache)").fetchall()
+            pk_cols = [row for row in cols_info if row[5] > 0]
+            if len(pk_cols) == 1:
+                conn.execute("ALTER TABLE http_cache RENAME TO http_cache_legacy")
+                conn.execute(
+                    "CREATE TABLE http_cache ("
+                    "norm_url TEXT NOT NULL, include_code INTEGER NOT NULL, markdown_body TEXT, "
+                    "etag TEXT, last_modified TEXT, fetched_at REAL, expires_at REAL, "
+                    "PRIMARY KEY (norm_url, include_code))"
+                )
+                conn.execute(
+                    "INSERT OR REPLACE INTO http_cache "
+                    "(norm_url, include_code, markdown_body, etag, last_modified, fetched_at, expires_at) "
+                    "SELECT norm_url, COALESCE(include_code, 0), markdown_body, etag, last_modified, fetched_at, expires_at "
+                    "FROM http_cache_legacy"
+                )
+                conn.execute("DROP TABLE http_cache_legacy")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS search_cache ("
+                "norm_query TEXT PRIMARY KEY, output TEXT, fetched_at REAL, expires_at REAL)"
+            )
+            conn.commit()
+            _SQLITE_CONNS[db_path_str] = conn
+            return conn
+        except Exception:
+            return None
 
 
 class _CacheDict(dict):
@@ -76,12 +90,14 @@ class _CacheDict(dict):
         self._table = table
 
     def clear(self) -> None:
-        super().clear()
-        if self._table == "http_cache":
-            _SESSION_SENT_BLOCKS.clear()
+        with evidence_cache.CACHE_LOCK:
+            super().clear()
+            if self._table == "http_cache":
+                _SESSION_SENT_BLOCKS.clear()
+                _SKIP_MEM_CACHE.clear()
         conn = _get_sqlite_conn()
         if conn is not None:
-            with contextlib.suppress(Exception):
+            with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
                 conn.execute(f"DELETE FROM {self._table}")
                 conn.commit()
 
@@ -111,6 +127,10 @@ IMPERSONATE_PROFILES: tuple[str, ...] = (
 
 _SESSIONS: dict[str, Any] = {}
 
+# Phase-1 batch warm-up threads use evidence_cache.TLS.warm and evidence_cache.stdout_guard().
+_PARALLEL_DEADLINE_S = 45.0
+
+
 DDG_HTML_URL = "https://html.duckduckgo.com/html/"
 
 _JS_CALLBACK_RE = re.compile(
@@ -130,22 +150,60 @@ _ANTIBOT_PATTERNS = re.compile(
     r"__identity_pow_cookie_check|/_pow/solve)",
     re.IGNORECASE,
 )
-_POW_CHALLENGE_ID_RE = re.compile(
-    r"""(?:challengeId|challenge_id)\s*[:=]\s*['"]([^'"]+)['"]""",
+_HARD_PAYWALL_STUB_RE = re.compile(
+    r"(digital codes premium|utilize the section level printing controls|"
+    r"premium toolbar|purchase this standard|buy this standard|"
+    r"access through your institution|purchase pdf|institutional login|"
+    r"get full access to this (?:article|standard)|full text is available to subscribers|"
+    r"koop deze norm|bestel deze norm|koop het volledige artikel|"
+    r"toegang via uw instelling|instellingslogin|koop pdf|alleen voor abonnees|"
+    r"diese norm kaufen|norm bestellen|volltext kaufen|zugang über ihre institution|"
+    r"institutioneller zugang|pdf kaufen|nur für abonnenten|"
+    r"acheter cette norme|commander cette norme|acheter l['’]article|acheter le pdf|"
+    r"accès via votre institution|connexion institutionnelle|réservé aux abonnés|"
+    r"texte intégral disponible aux abonnés)",
     re.IGNORECASE,
 )
-_POW_BITS_RE = re.compile(
-    r"""\bbits\s*[:=]\s*(\d+)""",
+_SOFT_PAYWALL_STUB_RE = re.compile(
+    r"(subscribe to read the full|sign in to read full article|"
+    r"access to full text requires|"
+    r"abonneer om het volledige|log in om het volledige|"
+    r"abonnieren sie.*vollständigen|anmelden um den vollständigen|"
+    r"abonnez-vous pour lire l['’]intégralité|connectez-vous pour lire)",
     re.IGNORECASE,
 )
-_POW_SOLVE_PATH_RE = re.compile(
-    r"""fetch\(\s*['"]([^'"]*?_pow/solve[^'"]*)['"]""",
-    re.IGNORECASE,
-)
-_COOKIE_GATE_RE = re.compile(
-    r"(cookies must be enabled|enable cookies for|please enable cookies|enable cookies)",
-    re.IGNORECASE,
-)
+
+
+def _is_paywall_or_stub_text(text: str, raw_len: int = 0) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if len(cleaned) <= 2500 and _HARD_PAYWALL_STUB_RE.search(cleaned):
+        return True
+    if _SOFT_PAYWALL_STUB_RE.search(cleaned):
+        kept: list[str] = []
+        for ln in cleaned.splitlines():
+            if not _SOFT_PAYWALL_STUB_RE.search(ln):
+                kept.append(ln)
+            else:
+                non_cta = [s for s in re.split(r"(?<=[.!?])\s+", ln) if not _SOFT_PAYWALL_STUB_RE.search(s)]
+                if non_cta:
+                    kept.append(" ".join(non_cta))
+        if len("\n".join(kept).strip()) <= 450:
+            return True
+    # Language-neutral structural guard: large HTML shell yielding tiny stub with zero sentence-like paragraphs
+    if raw_len >= 5000 and len(cleaned) <= 280:
+        has_sentence = any(
+            not ln.strip().startswith(("#", "|", "-", "*", ">"))
+            and ln.count("|") < 2
+            and len(ln.split()) >= 8
+            and re.search(r"[.!?。]$", ln.strip())
+            for ln in cleaned.splitlines()
+            if ln.strip()
+        )
+        if not has_sentence:
+            return True
+    return False
 _UI_NOISE_RE = re.compile(
     r"(Nieuw venster of tabblad|Opent in nieuw venster of tabblad|"
     r"Bewaren in Mijn Favorieten|drosnopseG)",
@@ -228,7 +286,6 @@ _TIER1_AUTHORITY_DOMAINS = (
     "whatwg.org",
     "owasp.org",
     "nist.gov",
-    "arxiv.org",
     "aclanthology.org",
     "doi.org",
     "docs.python.org",
@@ -239,8 +296,13 @@ _TIER1_AUTHORITY_DOMAINS = (
     "ema.europa.eu",
     "eur-lex.europa.eu",
     "wetten.overheid.nl",
+    "who.int",
+    "europa.eu",
+    "cen.eu",
+    "unece.org",
 )
 _TIER2_AUTHORITY_DOMAINS = (
+    "arxiv.org",
     "readthedocs.io",
     "github.com",
     "gitlab.com",
@@ -264,61 +326,82 @@ _IMMUTABLE_STD_DOMAINS = (
 )
 
 
+_D_QUERY_OR_URL = (
+    "Search query (4-6 core terms; 1-step relax on 0 hits; exact RFC 3986 host), 'open: <query>', http(s) URL, 'https://... <keywords>', or ' || '-items. Check ./docs/web_evidence/ & ./docs/reference/ + '## Search keywords' in ./docs/index.md first."
+)
+
+_D_FILTER_QUERY = (
+    "Keyword filter for http(s) URLs (or inline 'https://... <keywords>'). Pass on long pages, catalogs or PDFs (<10 KB) to filter sections by matching terms, with 'site:<domain>' fallback on 0 matches."
+)
+
+_D_INCLUDE_CODE = (
+    'Keep multi-line code blocks (<pre>, ```) when fetching an http(s) URL (default False keeps inline <code> only).'
+)
+
+_D_QUERIES_OR_URLS = (
+    'Batch list of up to 10 search queries or http(s) URLs executed in one call with shared SQLite WAL cache and URL deduplication.'
+)
+
+_D_AUTO_OPEN_TOP = (
+    "Number of top authoritative primary URLs (0-3) to auto-open after a DuckDuckGo search (or prefix 'open: ')."
+)
+
+_D_SECTION = (
+    "One section: 'u1#3' (outline id), 'r2#1' (result idx 2) or '#3' with url (<=3 KB). Fetch one more section= if a fact is missing."
+)
+
+_D_OUTLINE = (
+    'False restores the legacy full fetch (no outline).'
+)
+
+
 class SearchWebsiteInput(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     query_or_url: str = Field(
         default="",
         validation_alias=AliasChoices("query_or_url", "query", "url", "q"),
-        description=(
-            "Search query (4-6 core terms, or 'open: <query>' to auto-open top primary URL), "
-            "http(s) URL, 'https://... <keywords>', or ' || '-separated items. Follow the "
-            "'## Search keywords' rule when ./docs/index.md exists."
-        ),
+        description=_D_QUERY_OR_URL,
     )
     queries_or_urls: list[str] | None = Field(
         default=None,
-        description=(
-            "Optional batch list of up to 10 search queries or http(s) URLs executed in one "
-            "call with shared SQLite WAL cache and URL deduplication."
-        ),
+        description=_D_QUERIES_OR_URLS,
     )
     filter_query: str | None = Field(
         default=None,
         validation_alias=AliasChoices("filter_query", "filter", "keywords"),
-        description=(
-            "Keyword filter for http(s) URLs (or inline 'https://... <keywords>'). Pass by "
-            "default on long pages, catalogs or PDFs (<10 KB) to filter items/sections by "
-            "matching terms, with 'site:<domain>' fallback on 0 matches."
-        ),
+        description=_D_FILTER_QUERY,
     )
     include_code: bool = Field(
         default=False,
-        description=(
-            "Keep multi-line code blocks (<pre>, ```) when fetching an http(s) URL "
-            "(default False keeps inline <code> only)."
-        ),
+        description=_D_INCLUDE_CODE,
     )
     auto_open_top: int = Field(
         default=0,
         ge=0,
         le=3,
         validation_alias=AliasChoices("auto_open_top", "auto_open"),
-        description=(
-            "Number of top authoritative primary URLs (0-3) to auto-open and filter "
-            "after a DuckDuckGo search (or prefix 'open: ')."
-        ),
+        description=_D_AUTO_OPEN_TOP,
+    )
+    section: str | None = Field(
+        default=None,
+        description=_D_SECTION,
+    )
+    outline: bool = Field(
+        default=True,
+        description=_D_OUTLINE,
     )
 
     @model_validator(mode="after")
     def _must_not_be_empty(self) -> "SearchWebsiteInput":
         has_single = bool(self.query_or_url and self.query_or_url.strip())
+        has_section = bool(self.section and self.section.strip())
         cleaned_batch = [
             item.strip()
             for item in (self.queries_or_urls or [])
             if isinstance(item, str) and item.strip()
         ]
-        if not has_single and not cleaned_batch:
+        if not has_single and not cleaned_batch and not has_section:
             raise ValueError("query_or_url must not be empty")
         self.queries_or_urls = cleaned_batch if cleaned_batch else None
         return self
@@ -368,133 +451,23 @@ def _unwrap_consent_redirect(current_url: str, html_text: str) -> str | None:
 
 
 def _get_or_create_session(profile: str) -> Any:
-    session = _SESSIONS.get(profile)
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
+    store = _SESSIONS
+    if getattr(evidence_cache.TLS, "warm", False):
+        store = evidence_cache.TLS.__dict__.setdefault("sessions", {})
+    session = store.get(profile)
     if session is None:
         session = curl_requests.Session(impersonate=profile)
         session.cookies.update(DEFAULT_COOKIES)
-        _SESSIONS[profile] = session
+        store[profile] = session
     return session
 
 
-def _try_solve_cookie_or_pow_challenge(
-    session: Any,
-    url: str,
-    html_text: str,
-    req_headers: dict[str, str],
-    timeout: float,
-) -> Any | None:
-    """Autonomously solve SHA-256 Proof-of-Work (/ _pow/solve) or cookie-priming challenges on the active session."""
-    if not html_text:
-        return None
-
-    parsed = urlparse(url)
-    origin_referer = (
-        f"{parsed.scheme}://{parsed.netloc}/"
-        if parsed.scheme and parsed.netloc
-        else url
-    )
-
-    cid_match = _POW_CHALLENGE_ID_RE.search(html_text)
-    if cid_match and (
-        "/_pow/solve" in html_text or _POW_SOLVE_PATH_RE.search(html_text)
-    ):
-        challenge_id = cid_match.group(1)
-        bits_match = _POW_BITS_RE.search(html_text)
-        bits = min(max(int(bits_match.group(1)), 1), 22) if bits_match else 12
-        path_match = _POW_SOLVE_PATH_RE.search(html_text)
-        pow_path = path_match.group(1) if path_match else "/_pow/solve"
-        solve_url = urljoin(url, pow_path)
-
-        shift = 256 - bits
-        solved_nonce: int | None = None
-        for nonce in range(1 << (bits + 5)):
-            digest = hashlib.sha256(
-                f"{challenge_id}:{nonce}".encode()
-            ).digest()
-            if int.from_bytes(digest, "big") >> shift == 0:
-                solved_nonce = nonce
-                break
-
-        if solved_nonce is not None:
-            payload = json.dumps(
-                {
-                    "challenge_id": challenge_id,
-                    "nonce": str(solved_nonce),
-                    "redirect_url": url,
-                }
-            )
-            post_headers = {
-                **req_headers,
-                "Content-Type": "application/json",
-                "Referer": url,
-            }
-            try:
-                pow_resp = session.post(
-                    solve_url,
-                    data=payload,
-                    headers=post_headers,
-                    allow_redirects=True,
-                    timeout=timeout,
-                )
-                target_url = url
-                if getattr(pow_resp, "status_code", 500) < 400:
-                    try:
-                        res_json = pow_resp.json()
-                        if isinstance(res_json, dict) and res_json.get(
-                            "redirect_url"
-                        ):
-                            target_url = urljoin(
-                                url, str(res_json["redirect_url"])
-                            )
-                    except Exception:
-                        pass
-                    re_resp = session.get(
-                        target_url,
-                        headers={**req_headers, "Referer": url},
-                        allow_redirects=True,
-                        timeout=timeout,
-                    )
-                    re_url = str(getattr(re_resp, "url", target_url))
-                    if not _is_antibot_or_error_page(
-                        re_resp.status_code, re_resp.text, re_url
-                    ):
-                        return re_resp
-            except Exception:
-                pass
-
-    if _COOKIE_GATE_RE.search(html_text):
-        try:
-            session.get(
-                origin_referer,
-                headers=DEFAULT_HEADERS,
-                allow_redirects=True,
-                timeout=timeout,
-            )
-        except Exception:
-            pass
-        if hasattr(session, "cookies"):
-            try:
-                session.cookies.update(
-                    {"cookie_consent": "true", "cookies_enabled": "1"}
-                )
-            except Exception:
-                pass
-        try:
-            re_resp = session.get(
-                url,
-                headers={**req_headers, "Referer": origin_referer},
-                allow_redirects=True,
-                timeout=timeout,
-            )
-            re_url = str(getattr(re_resp, "url", url))
-            if not _is_antibot_or_error_page(
-                re_resp.status_code, re_resp.text, re_url
-            ):
-                return re_resp
-        except Exception:
-            pass
-
-    return None
+_POISON_BANNER = evidence_cache.POISON_BANNER
+_assert_safe_url = evidence_cache.assert_safe_url
+_screen_live_markdown = evidence_cache.screen_live_markdown
+_parse_cache_control = evidence_cache.parse_cache_control
 
 
 def _http_get(
@@ -502,104 +475,92 @@ def _http_get(
     timeout: float = 30.0,
     extra_headers: dict[str, str] | None = None,
 ) -> Any:
-    """Fetch URL with persistent cookie jar, consent-gate unwrapping, PoW/cookie-wall solving and TLS profile rotation."""
-    parsed = urlparse(url)
-    origin_referer = (
-        f"{parsed.scheme}://{parsed.netloc}/"
-        if parsed.scheme and parsed.netloc
-        else url
-    )
-    last_resp: Any = None
+    """Fetch URL with SSRF checks; fail closed on HTTP >= 400 or anti-bot gates."""
+    _assert_safe_url(url)
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
     last_exc: Exception | None = None
     base_hdrs = {**DEFAULT_HEADERS, **(extra_headers or {})}
 
+    def _safe_session_get(sess: Any, target_url: str, hdrs: dict[str, str]) -> Any:
+        cur_url = target_url
+        for _ in range(10):
+            _assert_safe_url(cur_url)
+            resp_hop = sess.get(
+                cur_url,
+                headers=hdrs,
+                allow_redirects=False,
+                timeout=timeout,
+            )
+            status = getattr(resp_hop, "status_code", 200)
+            loc = resp_hop.headers.get("location") if hasattr(resp_hop, "headers") else None
+            if status in (301, 302, 303, 307, 308) and loc:
+                cur_url = urljoin(cur_url, str(loc).strip())
+                _assert_safe_url(cur_url)
+                continue
+            final_hop_url = str(getattr(resp_hop, "url", cur_url) or cur_url)
+            if final_hop_url and final_hop_url != cur_url:
+                _assert_safe_url(final_hop_url)
+            return resp_hop
+        raise RuntimeError(f"Too many redirects fetching URL '{target_url}'")
+
     for profile in IMPERSONATE_PROFILES:
         session = _get_or_create_session(profile)
-        for attempt in range(3):
-            req_headers = (
-                {**base_hdrs, "Referer": origin_referer}
-                if attempt > 0
-                else base_hdrs
-            )
-            try:
-                resp = session.get(
-                    url,
-                    headers=req_headers,
-                    allow_redirects=True,
-                    timeout=timeout,
-                )
-            except Exception as exc:
-                exc_msg = str(exc)
-                if "61" in exc_msg or "content encoding" in exc_msg.lower():
-                    identity_headers = {
-                        **req_headers,
-                        "Accept-Encoding": "identity",
-                    }
+        try:
+            resp = _safe_session_get(session, url, base_hdrs)
+        except ValueError:
+            raise
+        except Exception as exc:
+            exc_msg = str(exc)
+            if "61" in exc_msg or "content encoding" in exc_msg.lower():
+                identity_headers = {
+                    **base_hdrs,
+                    "Accept-Encoding": "identity",
+                }
+                try:
+                    resp = _safe_session_get(session, url, identity_headers)
+                except ValueError:
+                    raise
+                except Exception:
                     try:
-                        resp = session.get(
-                            url,
-                            headers=identity_headers,
-                            allow_redirects=True,
-                            timeout=timeout,
+                        raw_session = curl_requests.Session(
+                            impersonate=profile,
+                            curl_options={CurlOpt.HTTP_CONTENT_DECODING: 0},
                         )
-                    except Exception:
-                        try:
-                            raw_session = curl_requests.Session(
-                                impersonate=profile,
-                                curl_options={CurlOpt.HTTP_CONTENT_DECODING: 0},
-                            )
-                            raw_session.cookies.update(DEFAULT_COOKIES)
-                            resp = raw_session.get(
-                                url,
-                                headers=identity_headers,
-                                allow_redirects=True,
-                                timeout=timeout,
-                            )
-                        except Exception as retry_exc:
-                            last_exc = retry_exc
-                            break
-                else:
-                    last_exc = exc
-                    break
+                        raw_session.cookies.update(DEFAULT_COOKIES)
+                        resp = _safe_session_get(raw_session, url, identity_headers)
+                    except ValueError:
+                        raise
+                    except Exception as retry_exc:
+                        last_exc = retry_exc
+                        continue
+            else:
+                last_exc = exc
+                continue
 
-            if resp.status_code == 304:
-                return resp
+        if resp.status_code == 304 or resp.status_code >= 400:
+            return resp
 
-            content_type = resp.headers.get("content-type", "")
-            is_html = "html" in content_type.lower() or not content_type
-            if is_html and resp.status_code < 400:
-                final_url = str(getattr(resp, "url", url))
-                callback_url = _unwrap_consent_redirect(final_url, resp.text)
-                if callback_url and callback_url != final_url:
-                    resp = session.get(
-                        callback_url,
-                        headers=base_hdrs,
-                        allow_redirects=True,
-                        timeout=timeout,
-                    )
-
-            last_resp = resp
+        content_type = resp.headers.get("content-type", "")
+        is_html = "html" in content_type.lower() or not content_type
+        if is_html:
             final_url = str(getattr(resp, "url", url))
-            if not is_html and resp.status_code < 400:
-                return resp
-            if not _is_antibot_or_error_page(
-                resp.status_code, resp.text, final_url
-            ):
-                return resp
-            if is_html:
-                solved = _try_solve_cookie_or_pow_challenge(
-                    session, final_url, resp.text, req_headers, timeout
-                )
-                if solved is not None:
-                    last_resp = solved
-                    solved_url = str(getattr(solved, "url", final_url))
-                    if not _is_antibot_or_error_page(
-                        solved.status_code, solved.text, solved_url
-                    ):
-                        return solved
+            callback_url = _unwrap_consent_redirect(final_url, resp.text)
+            if callback_url and callback_url != final_url:
+                _assert_safe_url(callback_url)
+                resp = _safe_session_get(session, callback_url, base_hdrs)
+                if resp.status_code >= 400:
+                    return resp
 
-    if last_resp is not None:
-        return last_resp
+        final_url = str(getattr(resp, "url", url))
+        if final_url:
+            _assert_safe_url(final_url)
+        if is_html and _is_antibot_or_error_page(
+            resp.status_code, resp.text, final_url
+        ):
+            return resp
+        return resp
+
     if last_exc is not None:
         raise last_exc
     raise RuntimeError(f"Failed to fetch URL '{url}'")
@@ -608,6 +569,8 @@ def _http_get(
 def _http_post(
     url: str, data: dict[str, str], timeout: float = 20.0
 ) -> Any:
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
     headers = {**DEFAULT_HEADERS, "Referer": "https://html.duckduckgo.com/"}
     session = curl_requests.Session(impersonate="chrome")
     return session.post(
@@ -620,7 +583,8 @@ def _http_post(
 
 
 def _fetch_html_via_browser(url: str, timeout: float = 25.0) -> str | None:
-    """Tier 3 fallback: render JS-only SPAs or strict WAF pages via local headless Chrome."""
+    """Tier 3 fallback: render JS-only SPAs on HTTP 200 via local headless Chrome."""
+    _assert_safe_url(url)
     try:
         from playwright.sync_api import sync_playwright
 
@@ -641,12 +605,16 @@ def _fetch_html_via_browser(url: str, timeout: float = 25.0) -> str | None:
                     locale="nl-NL",
                     user_agent=native_ua,
                 )
+                blocked_nav: list[str] = []
+                context.route("**/*", evidence_cache.make_browser_ssrf_handler(blocked_nav))
                 page = context.new_page()
                 resp = page.goto(
                     url,
                     wait_until="domcontentloaded",
                     timeout=int(timeout * 1000),
                 )
+                if blocked_nav:
+                    raise ValueError(f"Blocked SSRF browser redirect: {blocked_nav[0]}")
                 page.wait_for_timeout(1200)
                 for selector in (
                     "button:has-text('Akkoord')",
@@ -662,6 +630,10 @@ def _fetch_html_via_browser(url: str, timeout: float = 25.0) -> str | None:
                             break
                     except Exception:
                         pass
+                if blocked_nav:
+                    raise ValueError(f"Blocked SSRF browser redirect: {blocked_nav[0]}")
+                if getattr(page, "url", ""):
+                    _assert_safe_url(str(page.url))
                 html_content = page.content()
                 status_code = resp.status if resp is not None else 200
                 if _is_antibot_or_error_page(
@@ -671,6 +643,8 @@ def _fetch_html_via_browser(url: str, timeout: float = 25.0) -> str | None:
                 return html_content
             finally:
                 browser.close()
+    except ValueError:
+        raise
     except Exception:
         return None
 
@@ -712,6 +686,8 @@ class _CurlPrimpClient:
     def __init__(
         self, proxy: str | None = None, timeout: int | None = 10, **kwargs: Any
     ) -> None:
+        if "_SCRAPER_DEPS_LOADED" not in globals():
+            evidence_cache.load_scraper_deps(globals())
         self._timeout = float(timeout or 10)
         self._session = curl_requests.Session(
             impersonate="chrome",
@@ -747,7 +723,7 @@ def _is_ddg_anomaly(status_code: int, html_text: str) -> bool:
 
 
 def _clean_tracking_url(url: str) -> str:
-    """Strip tracking and session query parameters from URLs while preserving functional parameters."""
+    """Strip tracking query params."""
     if not url or "?" not in url:
         return url
     try:
@@ -791,7 +767,7 @@ def _normalize_pct_encoding(val: str) -> str:
 
 
 def _normalize_cache_url(url: str) -> str:
-    """Normalize HTTP(S) URI per RFC 3986 Section 6 (scheme/host case, unreserved %XX, default port, fragment, trailing slash)."""
+    """Normalize HTTP(S) URI per RFC 3986 Section 6."""
     cleaned = _clean_tracking_url((url or "").strip())
     if not cleaned:
         return ""
@@ -849,7 +825,7 @@ def _escape_dsv_field(val: str, is_url: bool = False) -> str:
 
 
 def _clean_ddgs_snippet(text: str, max_bytes: int = 380) -> str:
-    """Deduplicate concatenated multi-card ddgs snippets and keep complete sentences within max_bytes."""
+    """Deduplicate multi-card ddgs snippets within max_bytes."""
     cleaned = " ".join(str(text or "").split()).strip()
     if not cleaned:
         return ""
@@ -888,7 +864,7 @@ def _clean_ddgs_snippet(text: str, max_bytes: int = 380) -> str:
 
 
 def _rank_primary_authority_urls(results: list[Any]) -> list[str]:
-    """Rank candidate URLs by primary authority tier (Tier 1 standards/gov/edu, Tier 2 official docs/code, Tier 3 other)."""
+    """Rank candidate URLs by primary authority tier (Tier 1 standards/gov/edu, Tier 2 official docs/preprints/code, Tier 3 other)."""
     scored: list[tuple[int, int, str]] = []
     seen_norm: set[str] = set()
     for idx, item in enumerate(results):
@@ -907,8 +883,11 @@ def _rank_primary_authority_urls(results: list[Any]) -> list[str]:
         if host.startswith("www."):
             host = host[4:]
         tier = 3
+        is_official_tld = host.endswith((".gov", ".mil", ".edu")) or bool(
+            re.search(r"\.(?:gov|mil|edu|gouv)\.[a-z]{2}$", host)
+        )
         if (
-            host.endswith((".gov", ".mil", ".edu"))
+            is_official_tld
             or any(
                 host == d or host.endswith("." + d)
                 for d in _TIER1_AUTHORITY_DOMAINS
@@ -944,6 +923,8 @@ def _clean_ddg_href(raw_href: str) -> str:
 def _parse_ddg_html(
     html_text: str, max_results: int = 10
 ) -> list[dict[str, Any]]:
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
     tree = lxml_html.fromstring(html_text)
     results: list[dict[str, Any]] = []
     for div in tree.xpath('//div[contains(@class, "result__body")]'):
@@ -978,9 +959,11 @@ def _search_ddgs_fallback(
     query: str, max_results: int = 10
 ) -> list[dict[str, Any]]:
     """Tier 2 metasearch fallback via ddgs routed through curl_cffi OS DNS."""
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
     primp.Client = _CurlPrimpClient
     try:
-        with contextlib.redirect_stdout(sys.stderr):
+        with evidence_cache.stdout_guard():
             raw_results = DDGS().text(
                 query, max_results=max_results * 2, backend="auto"
             )
@@ -1361,6 +1344,8 @@ def _format_structured_items(
 
 def _extract_portal_headlines(html_text: str, base_url: str) -> str:
     """Extract structured headlines and links from portal/overview pages."""
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
     try:
         tree = lxml_html.fromstring(html_text)
     except Exception:
@@ -1470,7 +1455,9 @@ def _clean_plain_text_body(text: str, include_code: bool = False) -> str:
 def _extract_main_markdown(
     html_text: str, url: str, include_code: bool = False
 ) -> str:
-    """Extract main readable text via trafilatura keeping visible <pre> blocks while stripping hidden website scripts/styles."""
+    """Extract readable body via trafilatura keeping <pre> blocks."""
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
     prune_xpath = ["//script", "//style", "//svg", "//noscript", "//iframe"]
     extracted = trafilatura.extract(
         html_text,
@@ -1539,6 +1526,8 @@ def _html_to_markdown(
     filter_query: str | None = None,
     include_code: bool = False,
 ) -> str | None:
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
     cleaned_body = _extract_main_markdown(
         html_text, url, include_code=include_code
     )
@@ -1622,7 +1611,7 @@ def _apply_content_filter(
     max_headings: int = 25,
     max_bytes: int | None = None,
 ) -> str:
-    """Filter extracted Markdown items/blocks by filter_query; enforce max_bytes on complete blocks and apply session delta."""
+    """Filter Markdown blocks by query within max_bytes and track session deltas."""
     raw_terms = [
         t.lower()
         for t in re.split(r"\W+", filter_query)
@@ -1749,8 +1738,16 @@ def _fetch_url_as_markdown_uncached(
     max_blocks: int = 40,
     max_headings: int = 25,
     max_bytes: int | None = None,
+    raw: bool = False,
 ) -> str:
+    try:
+        _assert_safe_url(url)
+    except ValueError as exc:
+        return f"ERROR: Blocked unsafe URL '{url}': {exc}"
     norm_url = _normalize_cache_url(url)
+    batch_neg = evidence_cache.get_batch_neg_error(norm_url, bool(include_code))
+    if batch_neg is not None:
+        return batch_neg
     code_int = int(bool(include_code))
     now = time.time()
     host = (urlparse(url).hostname or "").lower()
@@ -1762,7 +1759,7 @@ def _fetch_url_as_markdown_uncached(
     conn = _get_sqlite_conn()
     cached_row: tuple[Any, ...] | None = None
     if conn is not None and norm_url:
-        with contextlib.suppress(Exception):
+        with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
             cur = conn.execute(
                 "SELECT markdown_body, etag, last_modified, fetched_at, expires_at "
                 "FROM http_cache WHERE norm_url = ? AND include_code = ?",
@@ -1771,6 +1768,8 @@ def _fetch_url_as_markdown_uncached(
             cached_row = cur.fetchone()
 
     def _finalize_body(raw_body: str) -> str:
+        if raw:
+            return raw_body
         body_out = raw_body
         active_fq = filter_query
         if (
@@ -1784,6 +1783,11 @@ def _fetch_url_as_markdown_uncached(
                 if len(w) >= 3 and not w.isdigit() and w.lower() not in _STOPWORDS and w.lower() not in ("html", "htm", "php", "pdf", "docs", "articles")
             ]
             active_fq = " ".join(path_words[:6]) if path_words else "overview specification"
+        hdr = evidence_cache.source_header(url, max_bytes)
+        content_budget = max_bytes
+        cand_reserve = 450 if active_fq and (max_bytes is None or max_bytes >= 750) else 0
+        if max_bytes is not None:
+            content_budget = max(250, max_bytes - len(hdr.encode("utf-8")) - cand_reserve - 4)
         if active_fq:
             body_out = _apply_content_filter(
                 body_out,
@@ -1791,11 +1795,25 @@ def _fetch_url_as_markdown_uncached(
                 active_fq,
                 max_blocks=max_blocks,
                 max_headings=max_headings,
-                max_bytes=max_bytes,
+                max_bytes=content_budget,
             )
-        return f"# Source: {url}\n\n{body_out}"
+        cand_footer = (
+            evidence_cache.build_quote_footer(raw_body, active_fq, visible_text=body_out, budget=max_bytes)
+            if active_fq
+            else ""
+        )
+        out = f"{hdr}\n\n{body_out}"
+        if cand_footer:
+            if max_bytes is not None and len(f"{out}\n\n{cand_footer}".encode("utf-8")) > max_bytes:
+                room = max(200, max_bytes - len(hdr.encode("utf-8")) - len(cand_footer.encode("utf-8")) - 4)
+                body_out = _trim_blocks(body_out, room)
+                out = f"{hdr}\n\n{body_out}"
+            out = f"{out}\n\n{cand_footer}"
+        return _screen_live_markdown(out)
 
     if cached_row is not None and cached_row[0] and now <= float(cached_row[4] or 0):
+        if _is_paywall_or_stub_text(str(cached_row[0])):
+            return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
         return _finalize_body(str(cached_row[0]))
 
     cond_headers: dict[str, str] = {}
@@ -1816,31 +1834,49 @@ def _fetch_url_as_markdown_uncached(
     except Exception as exc:
         return f"ERROR: Failed to fetch URL '{url}': {type(exc).__name__}: {exc}"
 
+    allow_store, next_expires = _parse_cache_control(
+        getattr(response, "headers", None), now, url_ttl
+    )
     if getattr(response, "status_code", 200) == 304 and cached_row is not None and cached_row[0]:
-        if conn is not None and norm_url:
-            with contextlib.suppress(Exception):
+        if _is_paywall_or_stub_text(str(cached_row[0])):
+            return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
+        if conn is not None and norm_url and allow_store:
+            with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
                 conn.execute(
-                    "UPDATE http_cache SET fetched_at = ?, expires_at = ? WHERE norm_url = ?",
-                    (now, now + url_ttl, norm_url),
+                    "UPDATE http_cache SET fetched_at = ?, expires_at = ? "
+                    "WHERE norm_url = ? AND include_code = ?",
+                    (now, next_expires, norm_url, code_int),
                 )
                 conn.commit()
+        with evidence_cache.CACHE_LOCK:
+            if not allow_store or next_expires <= now:
+                _SKIP_MEM_CACHE.add((norm_url, code_int))
+            else:
+                _SKIP_MEM_CACHE.discard((norm_url, code_int))
         return _finalize_body(str(cached_row[0]))
 
     def _save_to_sqlite(raw_md: str) -> None:
+        with evidence_cache.CACHE_LOCK:
+            if not allow_store or next_expires <= now:
+                _SKIP_MEM_CACHE.add((norm_url, code_int))
+            else:
+                _SKIP_MEM_CACHE.discard((norm_url, code_int))
+        if not allow_store:
+            return
         if conn is None or not norm_url or not raw_md or raw_md.startswith("ERROR:"):
             return
         etag_val = str(response.headers.get("etag", "") or "")
         lm_val = str(response.headers.get("last-modified", "") or "")
-        with contextlib.suppress(Exception):
+        with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
             conn.execute(
                 "INSERT OR REPLACE INTO http_cache "
                 "(norm_url, include_code, markdown_body, etag, last_modified, fetched_at, expires_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (norm_url, code_int, raw_md, etag_val, lm_val, now, now + url_ttl),
+                (norm_url, code_int, raw_md, etag_val, lm_val, now, next_expires),
             )
             conn.commit()
 
-    with contextlib.redirect_stdout(sys.stderr):
+    with evidence_cache.stdout_guard():
         final_url = str(getattr(response, "url", url))
         content_type = response.headers.get("content-type", "")
         is_html_like = (
@@ -1853,22 +1889,13 @@ def _fetch_url_as_markdown_uncached(
                 response.status_code, response.text, final_url
             )
         ):
-            rendered_html = _fetch_html_via_browser(url)
-            if rendered_html and not _is_antibot_or_error_page(
-                200, rendered_html, url
-            ):
-                md_from_browser = _html_to_markdown(
-                    rendered_html,
-                    url,
-                    filter_query=filter_query,
-                    include_code=include_code,
-                )
-                if md_from_browser:
-                    _save_to_sqlite(md_from_browser)
-                    return _finalize_body(md_from_browser)
+            if response.status_code in (404, 410):
+                err_msg = f"ERROR: HTTP {response.status_code} Not Found when fetching URL '{url}'."
+                evidence_cache.set_batch_neg_error(norm_url, bool(include_code), err_msg)
+                return err_msg
             return (
-                f"ERROR: HTTP {response.status_code} (or anti-bot challenge page) "
-                f"when fetching URL '{url}'."
+                f"ERROR: HTTP {response.status_code} (blocked, CAPTCHA, or anti-bot challenge gate) "
+                f"when fetching URL '{url}' — cannot bypass; open manually or use an open primary source."
             )
 
         raw_bytes = response.content
@@ -1878,11 +1905,7 @@ def _fetch_url_as_markdown_uncached(
 
         if _is_pdf(url, content_type, raw_bytes):
             try:
-                doc = pymupdf.open(stream=raw_bytes, filetype="pdf")
-                try:
-                    md_text = pymupdf4llm.to_markdown(doc)
-                finally:
-                    doc.close()
+                md_text = evidence_cache.extract_pdf_markdown_isolated(raw_bytes)
             except Exception as exc:
                 return f"ERROR: Failed to parse PDF from '{url}': {exc}"
 
@@ -1893,6 +1916,8 @@ def _fetch_url_as_markdown_uncached(
             )
             if not body_out:
                 body_out = md_text.strip()
+            if _is_paywall_or_stub_text(body_out):
+                return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
             _save_to_sqlite(body_out)
             return _finalize_body(body_out)
 
@@ -1906,20 +1931,29 @@ def _fetch_url_as_markdown_uncached(
             )
             if not body_out:
                 body_out = response.text
+            if _is_paywall_or_stub_text(body_out):
+                return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
             _save_to_sqlite(body_out)
             return _finalize_body(body_out)
 
+        raw_html_len = len(response.text)
         md_body = _html_to_markdown(
             response.text,
             url,
             filter_query=filter_query,
             include_code=include_code,
         )
+        if md_body and _is_paywall_or_stub_text(md_body, raw_len=raw_html_len):
+            return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
         if not md_body:
-            rendered_html = _fetch_html_via_browser(url)
+            try:
+                rendered_html = _fetch_html_via_browser(url)
+            except ValueError as exc:
+                return f"ERROR: Blocked unsafe URL '{url}': {exc}"
             if rendered_html and not _is_antibot_or_error_page(
                 200, rendered_html, url
             ):
+                raw_html_len = len(rendered_html)
                 md_body = _html_to_markdown(
                     rendered_html,
                     url,
@@ -1932,6 +1966,8 @@ def _fetch_url_as_markdown_uncached(
                 f"ERROR: Could not extract readable content from '{url}' "
                 "(page may require JavaScript or have no main article text)."
             )
+        if _is_paywall_or_stub_text(md_body, raw_len=raw_html_len):
+            return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
         _save_to_sqlite(md_body)
         return _finalize_body(md_body)
 
@@ -1944,12 +1980,20 @@ def _fetch_url_as_markdown(
     max_headings: int = 25,
     max_bytes: int | None = None,
 ) -> str:
+    try:
+        _assert_safe_url(url)
+    except ValueError as exc:
+        return f"ERROR: Blocked unsafe URL '{url}': {exc}"
+    norm = _normalize_cache_url(url)
+    code_int = int(bool(include_code))
     cache_key = (
-        _normalize_cache_url(url),
+        norm,
         _normalize_filter_key(filter_query),
         bool(include_code),
     )
-    cached = _URL_CACHE.get(cache_key)
+    with evidence_cache.CACHE_LOCK:
+        skip_mem = (norm, code_int) in _SKIP_MEM_CACHE
+        cached = None if skip_mem else _URL_CACHE.get(cache_key)
     if cached is not None and (
         max_bytes is None or len(cached.encode("utf-8")) <= max_bytes
     ):
@@ -1963,19 +2007,22 @@ def _fetch_url_as_markdown(
         max_bytes=max_bytes,
     )
     if not result.startswith("ERROR:"):
-        if len(_URL_CACHE) >= _MAX_CACHE_ENTRIES:
-            _URL_CACHE.pop(next(iter(_URL_CACHE)))
-        _URL_CACHE[cache_key] = result
+        with evidence_cache.CACHE_LOCK:
+            if (norm, code_int) not in _SKIP_MEM_CACHE:
+                if len(_URL_CACHE) >= _MAX_CACHE_ENTRIES:
+                    _URL_CACHE.pop(next(iter(_URL_CACHE)))
+                _URL_CACHE[cache_key] = result
     return result
 
 
 def _search_duckduckgo(query: str, max_results: int = 10) -> str:
     norm_query = " ".join(query.split())
-    cached = _SEARCH_CACHE.get(norm_query)
+    with evidence_cache.CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(norm_query)
     conn = _get_sqlite_conn()
     now = time.time()
     if cached is None and conn is not None and norm_query:
-        with contextlib.suppress(Exception):
+        with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
             cur = conn.execute(
                 "SELECT output, expires_at FROM search_cache WHERE norm_query = ?",
                 (norm_query,),
@@ -1983,7 +2030,8 @@ def _search_duckduckgo(query: str, max_results: int = 10) -> str:
             row = cur.fetchone()
             if row and row[0] and now <= float(row[1] or 0):
                 cached = str(row[0])
-                _SEARCH_CACHE[norm_query] = cached
+                with evidence_cache.CACHE_LOCK:
+                    _SEARCH_CACHE[norm_query] = cached
     if cached is not None:
         if max_results < 10 and cached.startswith("# DuckDuckGo Search Results for:"):
             c_lines = cached.splitlines()
@@ -2044,11 +2092,12 @@ def _search_duckduckgo(query: str, max_results: int = 10) -> str:
         )
         lines.append(f"{idx}|{title}|{href}|{body}")
     output = "\n".join(lines).strip()
-    if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
-        _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
-    _SEARCH_CACHE[norm_query] = output
+    with evidence_cache.CACHE_LOCK:
+        if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
+            _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
+        _SEARCH_CACHE[norm_query] = output
     if conn is not None and norm_query:
-        with contextlib.suppress(Exception):
+        with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
             conn.execute(
                 "INSERT OR REPLACE INTO search_cache (norm_query, output, fetched_at, expires_at) "
                 "VALUES (?, ?, ?, ?)",
@@ -2066,10 +2115,17 @@ _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
 def _deduplicate_ddg_batch_output(
     ddg_output: str, seen_urls: set[str], max_bytes: int | None = None
 ) -> str:
-    """Remove duplicate URLs already returned in earlier queries of the same batch and fit within max_bytes."""
-    if not ddg_output.startswith("# DuckDuckGo Search Results for:"):
+    """Remove duplicate batch URLs and fit max_bytes."""
+    ddg_prefix = ""
+    work = ddg_output
+    marker = "\n# DuckDuckGo Search Results for:"
+    if not work.startswith("# DuckDuckGo Search Results for:") and marker in work:
+        pre, _, rest = work.partition(marker)
+        ddg_prefix = pre + "\n"
+        work = "# DuckDuckGo Search Results for:" + rest
+    if not work.startswith("# DuckDuckGo Search Results for:"):
         return ddg_output
-    top_part, sep_part, tail_part = ddg_output.partition("\n\n# Source: ")
+    top_part, sep_part, tail_part = work.partition("\n\n# Source: ")
     lines = top_part.splitlines()
     if len(lines) < 3 or lines[1] != "#schema:idx|title|url|snippet":
         return ddg_output
@@ -2088,12 +2144,407 @@ def _deduplicate_ddg_batch_output(
             seen_urls.add(norm_url)
         row_str = f"{len(kept_rows) + 1}|{title}|{url_field}|{snippet}"
         if max_bytes is not None and kept_rows:
-            candidate_table = "\n".join(header_lines + kept_rows + [row_str])
-            if len(candidate_table.encode("utf-8")) > max_bytes:
+            trial = ddg_prefix + "\n".join(header_lines + kept_rows + [row_str]) + (sep_part + tail_part if sep_part else "")
+            if len(trial.encode("utf-8")) > max_bytes:
                 break
         kept_rows.append(row_str)
-    rebuilt = "\n".join(header_lines + kept_rows)
-    return f"{rebuilt}{sep_part}{tail_part}" if sep_part else rebuilt
+    if not kept_rows:
+        return ddg_prefix + "\n".join(header_lines) + (sep_part + tail_part if sep_part else "")
+    return ddg_prefix + "\n".join(header_lines + kept_rows) + (sep_part + tail_part if sep_part else "")
+
+
+OUTLINE_MAX_BYTES = 1200
+SECTION_MAX_BYTES = 3000
+_PAGE_IDS: dict[str, int] = {}
+_ID_TO_URL: dict[str, str] = {}
+_RESULT_IDS: dict[str, str] = {}
+_RAW_MD_CACHE: dict[tuple[str, bool], str] = {}
+
+
+def _outline_enabled(outline: bool = True) -> bool:
+    # Plan C switch: outline=False or WEB_SEARCH_OUTLINE=0 restores the legacy full fetch.
+    env = os.environ.get("WEB_SEARCH_OUTLINE", "1").strip().lower()
+    return bool(outline) and env not in ("0", "false", "no", "off")
+
+
+def _page_id(url: str) -> str:
+    norm = _normalize_cache_url(url) or url
+    if norm not in _PAGE_IDS:
+        _PAGE_IDS[norm] = len(_PAGE_IDS) + 1
+        _ID_TO_URL[f"u{_PAGE_IDS[norm]}"] = url
+    return f"u{_PAGE_IDS[norm]}"
+
+
+def _register_result_ids(ddg_out: str, *, clear: bool = False) -> None:
+    # Result row idx n becomes id rn (valid until the next search).
+    if clear:
+        _RESULT_IDS.clear()
+    marker = "# DuckDuckGo Search Results for:"
+    idx_m = ddg_out.find(marker)
+    if idx_m == -1:
+        return
+    table_part = ddg_out[idx_m:].partition("\n\n# Source:")[0]
+    for line in table_part.splitlines()[2:]:
+        parts = _UNESCAPED_PIPE_RE.split(line, maxsplit=3)
+        if len(parts) == 4 and parts[0].strip().isdigit() and parts[2].startswith("http"):
+            _RESULT_IDS[f"r{parts[0].strip()}"] = parts[2]
+
+
+def _pieces(text: str, limit: int) -> list[str]:
+    # Split text into pieces <= limit bytes on line boundaries (hard-wrap very long lines).
+    if len(text.encode("utf-8")) <= limit:
+        return [text]
+    out: list[str] = []
+    cur = ""
+    for line in text.splitlines():
+        while len(line.encode("utf-8")) > limit:
+            step = max(1, limit // 4)
+            if cur:
+                out.append(cur)
+                cur = ""
+            out.append(line[:step])
+            line = line[step:]
+        trial = f"{cur}\n{line}" if cur else line
+        if len(trial.encode("utf-8")) > limit and cur:
+            out.append(cur)
+            cur = line
+        else:
+            cur = trial
+    if cur:
+        out.append(cur)
+    return out
+
+
+def _split_sections(body: str) -> list[tuple[str, str]]:
+    # Split Markdown into (heading, text) sections, each <= SECTION_MAX_BYTES, on complete blocks.
+    raw: list[tuple[str, str]] = []
+    cur_h, cur, fenced = "(intro)", [], False
+    h_re = re.compile(r"^#{1,6}\s+(.+?)\s*$")
+
+    def _flush() -> None:
+        text = "\n".join(cur).strip()
+        if text and any(ln.strip() and not h_re.match(ln) for ln in cur):
+            raw.append((cur_h, text))
+
+    for line in body.splitlines():
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        m = None if fenced or line.startswith("#schema:") else h_re.match(line)
+        if m:
+            _flush()
+            clean = re.sub(r"\[(?:#|¶|permalink)\]\([^)]*\)", "", m.group(1)).strip()
+            cur_h = re.sub(r"\s*[#¶]+\s*$", "", clean).strip() or "(untitled)"
+            cur = [line]
+        else:
+            cur.append(line)
+    _flush()
+
+    def _label(heading: str, chunk: str, part: int) -> str:
+        if heading == "(intro)":
+            return re.sub(r"[\s|#*]+", " ", chunk).strip()[:50]
+        return heading if part == 1 else f"{heading} (part {part})"
+
+    out: list[tuple[str, str]] = []
+    for heading, text in raw:
+        if len(text.encode("utf-8")) <= SECTION_MAX_BYTES:
+            out.append((_label(heading, text, 1), text))
+            continue
+        chunk, part = "", 1
+        for para in re.split(r"\n\s*\n", text):
+            for piece in _pieces(para, SECTION_MAX_BYTES):
+                trial = f"{chunk}\n\n{piece}" if chunk else piece
+                if chunk and len(trial.encode("utf-8")) > SECTION_MAX_BYTES:
+                    out.append((_label(heading, chunk, part), chunk))
+                    part += 1
+                    chunk = piece
+                else:
+                    chunk = trial
+        if chunk:
+            out.append((_label(heading, chunk, part), chunk))
+    return out
+
+
+def _get_raw_markdown(url: str, include_code: bool = False) -> str:
+    # Full extracted Markdown of a URL (memory + SQLite/ETag cache; no refetch for a 2nd section).
+    norm = _normalize_cache_url(url)
+    code_int = int(bool(include_code))
+    key = (norm, bool(include_code))
+    with evidence_cache.CACHE_LOCK:
+        hit = None if (norm, code_int) in _SKIP_MEM_CACHE else _RAW_MD_CACHE.get(key)
+    if hit is not None:
+        return hit
+    res = _fetch_url_as_markdown_uncached(url, include_code=include_code, raw=True)
+    if not res.startswith("ERROR:") and len(res.encode("utf-8")) <= 512_000:
+        with evidence_cache.CACHE_LOCK:
+            if (norm, code_int) not in _SKIP_MEM_CACHE:
+                if len(_RAW_MD_CACHE) >= 16:
+                    _RAW_MD_CACHE.pop(next(iter(_RAW_MD_CACHE)))
+                _RAW_MD_CACHE[key] = res
+    return res
+
+
+def _build_outline(url: str, body: str, cap: int = OUTLINE_MAX_BYTES) -> str:
+    # Outline <= cap bytes: source header plus one 'uN#k | heading | ~B' line per section.
+    secs = _split_sections(body)
+    pid = _page_id(url)
+    shown_url = url if len(url) <= 160 else url[:157] + "..."
+    head = (
+        f"# Source: {shown_url}\n"
+        f"#outline {pid} | {len(secs)} sections | ~{len(body.encode('utf-8'))} B"
+        f' | section="{pid}#k" | k|heading|B'
+    )
+    lines = [head]
+    used = len(head.encode("utf-8"))
+    for i, (heading, text) in enumerate(secs, start=1):
+        row = f"{i}|{heading[:60]}|{len(text.encode('utf-8'))}"
+        tail = f"\n... +{len(secs) - i} more ({i + 1}..{len(secs)})"
+        if used + 1 + len(row.encode("utf-8")) + len(tail.encode("utf-8")) > cap and i < len(secs):
+            lines.append(tail.strip("\n"))
+            break
+        if used + 1 + len(row.encode("utf-8")) > cap:
+            break
+        lines.append(row)
+        used += 1 + len(row.encode("utf-8"))
+    return "\n".join(lines)
+
+
+def _loss_guard(returned: str, source: str) -> list[str]:
+    # Numbers/dates present in the returned section but absent from its source section.
+    src = set(re.compile(r"\d[\d.,:/\-]*\d|\d").findall(source))
+    return sorted(set(re.compile(r"\d[\d.,:/\-]*\d|\d").findall(returned)) - src)
+
+
+def _trim_blocks(text: str, cap: int) -> str:
+    if len(text.encode("utf-8")) <= cap:
+        return text
+    kept: list[str] = []
+    for blk in re.split(r"\n\s*\n", text):
+        trial = "\n\n".join(kept + [blk])
+        if len(trial.encode("utf-8")) > cap:
+            break
+        kept.append(blk)
+    if kept:
+        return "\n\n".join(kept)
+    return _pieces(text, cap)[0]
+
+
+def _fetch_section(
+    url: str, idx: int, include_code: bool = False, max_bytes: int | None = None
+) -> str:
+    body = _get_raw_markdown(url, include_code)
+    if body.startswith("ERROR:"):
+        return body
+    secs = _split_sections(body)
+    pid = _page_id(url)
+    if not 1 <= idx <= len(secs):
+        return f"ERROR: section {pid}#{idx} out of range (1..{len(secs)}) for '{url}'."
+    heading, src = secs[idx - 1]
+    if re.match(r"#{1,6}\s", src) and "\n" in src:
+        src = src.split("\n", 1)[1].strip()
+    cap = min(SECTION_MAX_BYTES, max_bytes) if max_bytes else SECTION_MAX_BYTES
+    nxt = f" | next {pid}#{idx + 1}" if idx < len(secs) else ""
+    head = f"# Source: {url}\n## Section {pid}#{idx}/{len(secs)}: {heading}{nxt}\n\n"
+    room = max(200, cap - len(head.encode("utf-8")))
+    text = _trim_blocks(src, room)
+    guard_note = ""
+    missing = _loss_guard(text, src)
+    if missing:
+        text = _pieces(src, room)[0]
+        guard_note = f"\n\n<!-- loss-guard: dropped unsupported numbers {missing} -->"
+    return _screen_live_markdown(f"{head}{text}{guard_note}")
+
+
+def _fetch_outline(url: str, include_code: bool, max_bytes: int | None) -> str:
+    body = _get_raw_markdown(url, include_code)
+    if body.startswith("ERROR:"):
+        return body
+    cap = OUTLINE_MAX_BYTES if not max_bytes else min(OUTLINE_MAX_BYTES, max(300, max_bytes))
+    if len(body.encode("utf-8")) <= 8000:
+        return _screen_live_markdown(f"# Source: {url}\n\n{body}")
+    return _screen_live_markdown(_build_outline(url, body, cap))
+
+
+def _outline_and_best_section(
+    url: str, query: str, include_code: bool, budget: int | None = None
+) -> str:
+    # Term-dense windows must cover ALL query terms
+    # present in the page; legacy filtered output wins when it is <= the new selection.
+    body = _get_raw_markdown(url, include_code)
+    if body.startswith("ERROR:"):
+        return body
+
+    hdr = evidence_cache.source_header(url, budget)
+    cand_reserve = 450 if (budget is not None and budget >= 750) else 0
+    content_budget = max(250, budget - len(hdr.encode("utf-8")) - cand_reserve - 4) if budget is not None else None
+
+    def legacy() -> str:
+        norm = _normalize_cache_url(url)
+        code_int = int(bool(include_code))
+        ck = (norm, _normalize_filter_key(query), bool(include_code))
+        with evidence_cache.CACHE_LOCK:
+            skip_mem = (norm, code_int) in _SKIP_MEM_CACHE
+            cached = None if skip_mem else _URL_CACHE.get(ck)
+        if cached is not None and (budget is None or len(cached.encode("utf-8")) <= budget):
+            return cached
+        snap = set(_SESSION_SENT_BLOCKS[norm]) if norm in _SESSION_SENT_BLOCKS else None
+        filtered = _apply_content_filter(
+            body,
+            url,
+            query,
+            max_blocks=15 if content_budget else 40,
+            max_headings=15 if content_budget else 25,
+            max_bytes=content_budget,
+        )
+        if snap is None:
+            _SESSION_SENT_BLOCKS.pop(norm, None)
+        else:
+            _SESSION_SENT_BLOCKS[norm] = snap
+        cand_footer = evidence_cache.build_quote_footer(body, query, visible_text=filtered, budget=budget)
+        out = f"{hdr}\n\n{filtered}"
+        if cand_footer:
+            if budget is not None and len(f"{out}\n\n{cand_footer}".encode("utf-8")) > budget:
+                filtered = _trim_blocks(filtered, max(200, budget - len(hdr.encode("utf-8")) - len(cand_footer.encode("utf-8")) - 4))
+                out = f"{hdr}\n\n{filtered}"
+            out = f"{out}\n\n{cand_footer}"
+        out = _screen_live_markdown(out)
+        with evidence_cache.CACHE_LOCK:
+            if (norm, code_int) not in _SKIP_MEM_CACHE:
+                if len(_URL_CACHE) >= _MAX_CACHE_ENTRIES:
+                    _URL_CACHE.pop(next(iter(_URL_CACHE)))
+                _URL_CACHE[ck] = out
+        return out
+
+    body_bytes = len(body.encode("utf-8"))
+    if body_bytes <= 8000:
+        return legacy()
+    terms = []
+    for tok in re.split(r"\W+", query.lower()):
+        if (len(tok) >= 2 or tok.isdigit()) and tok not in _STOPWORDS and tok not in terms:
+            terms.append(tok)
+    if not terms:
+        return legacy()
+    raw_lines = body.splitlines()
+    txt: list[str] = []
+    low_lines: list[str] = []
+    line_offsets: list[int] = []
+    cur_off = 0
+    for s in raw_lines:
+        if s.strip():
+            txt.append(s)
+            ls = s.lower()
+            low_lines.append(ls)
+            line_offsets.append(cur_off)
+            cur_off += len(ls) + 1
+    low_body = "\n".join(low_lines)
+    n_lines = len(txt)
+    hs: dict[int, set[str]] = {}
+    counts: dict[int, dict[str, int]] = {}
+    df = {tok: 0 for tok in terms}
+    import bisect
+    for tok in terms:
+        pos = low_body.find(tok)
+        if pos == -1:
+            continue
+        is_long = len(tok) >= 4
+        rx = None if is_long else re.compile(rf"\b{re.escape(tok)}\b")
+        while pos != -1:
+            idx = bisect.bisect_right(line_offsets, pos) - 1
+            s = low_lines[idx]
+            cnt = s.count(tok) if is_long else len(rx.findall(s))  # type: ignore[union-attr]
+            if cnt > 0:
+                hs.setdefault(idx, set()).add(tok)
+                counts.setdefault(idx, {})[tok] = cnt
+                df[tok] += 1
+            next_start = line_offsets[idx + 1] if idx + 1 < n_lines else len(low_body)
+            pos = low_body.find(tok, next_start)
+    need = {tok for tok in terms if df[tok]}
+    if not need:
+        return legacy()
+    inv_sqrt_df = {tok: 1.0 / math.sqrt(df[tok]) for tok in need}
+    inv_df = {tok: 1.0 / df[tok] for tok in need}
+    line_scores = {
+        i: sum((1.0 + math.log(n)) * inv_sqrt_df[k] for k, n in c_map.items())
+        for i, c_map in counts.items()
+    }
+    cand_centers: set[int] = set()
+    for i in hs:
+        for j in range(max(0, i - 2), min(n_lines, i + 3)):
+            cand_centers.add(j)
+    spans_pool: list[tuple[int, range, set[str], float, float]] = []
+    for i in sorted(cand_centers):
+        sp = range(max(0, i - 2), min(n_lines, i + 3))
+        w: set[str] = set()
+        sc = 0.0
+        for j in sp:
+            if j in hs:
+                w |= hs[j]
+                sc += line_scores[j]
+        if w:
+            spans_pool.append((i, sp, w, sum(inv_sqrt_df[k] for k in w), sc))
+    if len(spans_pool) > 250:
+        by_term: set[int] = set()
+        for k in need:
+            top_k = sorted((x for x in spans_pool if k in x[2]), key=lambda x: (x[3], x[4], -x[0]), reverse=True)[:40]
+            by_term.update(x[0] for x in top_k)
+        top_all = sorted(spans_pool, key=lambda x: (x[3], x[4], -x[0]), reverse=True)[:200]
+        by_term.update(x[0] for x in top_all)
+        spans_pool = [x for x in spans_pool if x[0] in by_term]
+    covered: set[str] = set()
+    used: set[int] = set()
+    spans: list[range] = []
+    size = 0
+    while need and len(spans) < 14 and not (covered == need and size >= min(6500, len(body) * 2 // 5)):
+        best = None
+        rem = need - covered
+        for _, span, w, w_idf, sp_sc in spans_pool:
+            if any(j in used for j in span):
+                continue
+            g = (
+                sum(inv_df[k] for k in rem if k in w),
+                w_idf,
+                sp_sc,
+                -span.start,
+            )
+            if best is None or g > best[0]:
+                best = (g, span, w)
+        if best is None or best[0][1] <= 0:
+            break
+        used |= set(best[1])
+        covered |= best[2]
+        size += sum(len(txt[j].encode("utf-8")) + 1 for j in best[1])
+        spans.append(best[1])
+    if covered != need or not spans:
+        return legacy()
+    spans.sort(key=lambda s: s.start)
+    win_body = "\n...\n".join("\n".join(txt[j] for j in s) for s in spans)
+    new = (
+        f"{hdr}\n#windows {_page_id(url)} | {len(spans)} windows | "
+        f"all {len(need)} terms covered | fact missing: url alone = outline, then section=\"uN#k\"\n\n"
+        + win_body
+    )
+    cand_footer = evidence_cache.build_quote_footer(body, query, visible_text=win_body, budget=budget)
+    if cand_footer:
+        if budget is not None and len(f"{new}\n\n{cand_footer}".encode("utf-8")) > budget:
+            new = _trim_blocks(new, max(250, budget - len(cand_footer.encode("utf-8")) - 2))
+        new = f"{new}\n\n{cand_footer}"
+    new = _screen_live_markdown(new)
+    if body_bytes > 40_000 and (budget is None or len(new.encode("utf-8")) <= budget):
+        return new
+    old = legacy()
+    return old if len(old.encode("utf-8")) <= len(new.encode("utf-8")) else new
+
+
+def _resolve_section_ref(
+    section: str, url_hint: str | None
+) -> tuple[str | None, int, str]:
+    m = re.compile(r"^(?:([ur]\d+)#|#)?(\d+)$", re.IGNORECASE).match(section.strip())
+    if not m:
+        return None, 0, f"ERROR: invalid section '{section}' (use 'u1#3', 'r2#3' or '#3' with a url)."
+    pid = (m.group(1) or "").lower()
+    url = url_hint or (_ID_TO_URL.get(pid) if pid.startswith("u") else _RESULT_IDS.get(pid))
+    if not url:
+        return None, 0, f"ERROR: unknown page id '{pid or section}' (fetch the url or search first)."
+    return url, int(m.group(2)), ""
 
 
 def _execute_single_target(
@@ -2105,28 +2556,147 @@ def _execute_single_target(
     max_ddg_results: int = 10,
     auto_open_top: int = 0,
     max_bytes: int | None = None,
+    section: str | None = None,
+    outline: bool = True,
+    _allow_404_recovery: bool = True,
+    _register_ids: bool = True,
 ) -> str:
     effective_auto_open = auto_open_top
     cleaned_raw = raw_item.strip()
+    if re.match(r"^(?:file|ftp|gopher|data)://", cleaned_raw, re.IGNORECASE):
+        try:
+            _assert_safe_url(cleaned_raw.split(None, 1)[0])
+        except ValueError as exc:
+            return f"ERROR: Blocked unsafe URL '{cleaned_raw}': {exc}"
+    outline_on = _outline_enabled(outline)
+    bare_ref = re.fullmatch(r"([ur]\d+)#(\d+)", cleaned_raw, re.IGNORECASE)
+    if bare_ref:
+        section, cleaned_raw = cleaned_raw, bare_ref.group(1)
+    alias = re.compile(r"^([ur]\d+)(\s+.*)?$", re.IGNORECASE).match(cleaned_raw)
+    if alias:
+        alias_id = alias.group(1).lower()
+        alias_url = _ID_TO_URL.get(alias_id) if alias_id[0] == "u" else _RESULT_IDS.get(alias_id)
+        if alias_url:
+            cleaned_raw = alias_url + (alias.group(2) or "")
     open_match = re.match(r"^(?:open:|@open\b)\s*(.+)$", cleaned_raw, re.IGNORECASE)
     if open_match and not _is_url(cleaned_raw):
         cleaned_raw = open_match.group(1).strip()
         effective_auto_open = max(1, effective_auto_open)
 
     target, active_filter = _split_url_and_filter(cleaned_raw, filter_query)
-    if _is_url(target):
-        return _fetch_url_as_markdown(
-            target,
-            filter_query=active_filter,
-            include_code=include_code,
-            max_blocks=max_blocks,
-            max_headings=max_headings,
-            max_bytes=max_bytes,
+    if section:
+        ref_url, ref_idx, ref_err = _resolve_section_ref(
+            section, target if _is_url(target) else None
         )
+        if ref_err or ref_url is None:
+            return ref_err
+        return _fetch_section(ref_url, ref_idx, include_code, max_bytes)
+    if _is_url(target):
+        if outline_on and not active_filter:
+            res = _fetch_outline(target, include_code, max_bytes)
+        elif outline_on:
+            raw_md = _get_raw_markdown(target, include_code)
+            if raw_md.startswith("ERROR:"):
+                res = raw_md
+            elif len(raw_md.encode("utf-8")) > 8000:
+                res = _outline_and_best_section(
+                    target, active_filter, include_code, budget=max_bytes
+                )
+            else:
+                res = _fetch_url_as_markdown(
+                    target,
+                    filter_query=active_filter,
+                    include_code=include_code,
+                    max_blocks=max_blocks,
+                    max_headings=max_headings,
+                    max_bytes=max_bytes,
+                )
+        else:
+            res = _fetch_url_as_markdown(
+                target,
+                filter_query=active_filter,
+                include_code=include_code,
+                max_blocks=max_blocks,
+                max_headings=max_headings,
+                max_bytes=max_bytes,
+            )
+
+        if _allow_404_recovery and res.startswith(
+            ("ERROR: HTTP 404 Not Found", "ERROR: HTTP 410 Not Found")
+        ):
+            code = "410" if res.startswith("ERROR: HTTP 410") else "404"
+            site_q, relaxed_q = evidence_cache.build_404_recovery_query(target)
+            if site_q:
+                norm_target = _normalize_cache_url(target)
+
+                def _pick_cand(ddg_text: str) -> str | None:
+                    if not ddg_text.startswith("# DuckDuckGo Search Results for:"):
+                        return None
+                    rows: list[dict[str, Any]] = []
+                    for ln in ddg_text.splitlines()[2:]:
+                        pts = _UNESCAPED_PIPE_RE.split(ln, maxsplit=3)
+                        if len(pts) == 4:
+                            rows.append({"title": pts[1], "href": pts[2], "body": pts[3]})
+                    for cand in _rank_primary_authority_urls(rows):
+                        if _normalize_cache_url(cand) != norm_target:
+                            return cand
+                    return None
+
+                used_q = site_q
+                cand_url = _pick_cand(_search_duckduckgo(site_q, max_results=6))
+                if cand_url is None and relaxed_q and relaxed_q != site_q:
+                    used_q = relaxed_q
+                    cand_url = _pick_cand(_search_duckduckgo(relaxed_q, max_results=6))
+                if cand_url:
+                    rec_out = _execute_single_target(
+                        cand_url,
+                        active_filter,
+                        include_code,
+                        max_blocks=max_blocks,
+                        max_headings=max_headings,
+                        max_ddg_results=max_ddg_results,
+                        auto_open_top=0,
+                        max_bytes=max_bytes,
+                        section=section,
+                        outline=outline,
+                        _allow_404_recovery=False,
+                    )
+                    if not rec_out.startswith("ERROR:"):
+                        note = (
+                            f"# Note: HTTP {code} Not Found at '{target}'; "
+                            f"recovered via '{used_q}' -> opened live source '{cand_url}' "
+                            f"(cite '{cand_url}', NEVER '{target}')\n\n"
+                        )
+                        if max_bytes is not None and len((note + rec_out).encode("utf-8")) > max_bytes:
+                            rec_out = _trim_blocks(
+                                rec_out, max(250, max_bytes - len(note.encode("utf-8")))
+                            )
+                        return note + rec_out
+        return res
 
     ddg_out = _search_duckduckgo(target, max_results=max_ddg_results)
+    if _register_ids and ddg_out.startswith("# DuckDuckGo Search Results for:"):
+        _register_result_ids(ddg_out, clear=True)
+    known_ev = evidence_cache.find_known_evidence(
+        target,
+        cache_conn=_get_sqlite_conn(),
+        normalize_url_fn=_normalize_cache_url,
+    )
+    prefix_known = f"{known_ev}\n\n" if known_ev else ""
+    if max_bytes is not None and prefix_known and len((prefix_known + ddg_out).encode("utf-8")) > max_bytes:
+        avail_k = max(0, max_bytes - len(ddg_out.encode("utf-8")) - 2)
+        if avail_k < 180:
+            prefix_known = ""
+        else:
+            known_ev = evidence_cache.find_known_evidence(
+                target,
+                cache_conn=_get_sqlite_conn(),
+                normalize_url_fn=_normalize_cache_url,
+                max_bytes=avail_k,
+            )
+            prefix_known = f"{known_ev}\n\n" if known_ev else ""
     if effective_auto_open <= 0 or not ddg_out.startswith("# DuckDuckGo Search Results for:"):
-        return ddg_out
+        return prefix_known + ddg_out
 
     row_dicts: list[dict[str, Any]] = []
     for line in ddg_out.splitlines()[2:]:
@@ -2136,24 +2706,32 @@ def _execute_single_target(
 
     ranked_urls = _rank_primary_authority_urls(row_dicts)
     if not ranked_urls:
-        return ddg_out
+        return prefix_known + ddg_out
 
     open_filter = active_filter or target
     opened_sections: list[str] = []
     budget_total = max_bytes if max_bytes is not None else 9200
     min_open_floor = 350 if max_bytes is not None else 1400
-    rem_open_bytes = max(min_open_floor, budget_total - len(ddg_out.encode("utf-8")) - 8)
+    rem_open_bytes = max(min_open_floor, budget_total - len(prefix_known.encode("utf-8")) - len(ddg_out.encode("utf-8")) - 8)
     for cand_url in ranked_urls:
         rem_slots = effective_auto_open - len(opened_sections)
         slot_bytes = max(min_open_floor, rem_open_bytes // max(1, rem_slots))
-        page_out = _fetch_url_as_markdown(
-            cand_url,
-            filter_query=open_filter,
-            include_code=include_code,
-            max_blocks=min(max_blocks, 15),
-            max_headings=min(max_headings, 15),
-            max_bytes=slot_bytes,
-        )
+        if outline_on:
+            page_out = _outline_and_best_section(
+                cand_url,
+                open_filter,
+                include_code,
+                budget=slot_bytes,
+            )
+        else:
+            page_out = _fetch_url_as_markdown(
+                cand_url,
+                filter_query=open_filter,
+                include_code=include_code,
+                max_blocks=min(max_blocks, 15),
+                max_headings=min(max_headings, 15),
+                max_bytes=slot_bytes,
+            )
         if not page_out.startswith("ERROR:"):
             opened_sections.append(page_out)
             rem_open_bytes = max(min_open_floor, rem_open_bytes - len(page_out.encode("utf-8")))
@@ -2161,8 +2739,20 @@ def _execute_single_target(
                 break
 
     if not opened_sections:
-        return ddg_out
-    return ddg_out + "\n\n" + "\n\n".join(opened_sections)
+        return prefix_known + ddg_out
+    return prefix_known + ddg_out + "\n\n" + "\n\n".join(opened_sections)
+
+
+def _warm_batch_item(*args: Any) -> None:
+    evidence_cache.warm_batch_item(
+        *args,
+        is_url_fn=_is_url,
+        split_url_fn=_split_url_and_filter,
+        fetch_uncached_fn=_fetch_url_as_markdown_uncached,
+        search_ddg_fn=_search_duckduckgo,
+        rank_urls_fn=_rank_primary_authority_urls,
+        pipe_re=_UNESCAPED_PIPE_RE,
+    )
 
 
 @mcp.tool(output_schema=None)
@@ -2173,9 +2763,7 @@ def search_website(
             default="",
             validation_alias=AliasChoices("query_or_url", "query", "url", "q"),
             description=(
-                "Search query (4-6 core terms, or 'open: <query>' to auto-open top primary URL), "
-                "http(s) URL, 'https://... <keywords>', or ' || '-separated items. Follow the "
-                "'## Search keywords' rule when ./docs/index.md exists."
+                _D_QUERY_OR_URL
             ),
         ),
     ] = "",
@@ -2185,9 +2773,7 @@ def search_website(
             default=None,
             validation_alias=AliasChoices("filter_query", "filter", "keywords"),
             description=(
-                "Keyword filter for http(s) URLs (or inline 'https://... <keywords>'). Pass by "
-                "default on long pages, catalogs or PDFs (<10 KB) to filter items/sections by "
-                "matching terms, with 'site:<domain>' fallback on 0 matches."
+                _D_FILTER_QUERY
             ),
         ),
     ] = None,
@@ -2196,8 +2782,7 @@ def search_website(
         Field(
             default=False,
             description=(
-                "Keep multi-line code blocks (<pre>, ```) when fetching an http(s) URL "
-                "(default False keeps inline <code> only)."
+                _D_INCLUDE_CODE
             ),
         ),
     ] = False,
@@ -2206,8 +2791,7 @@ def search_website(
         Field(
             default=None,
             description=(
-                "Optional batch list of up to 10 search queries or http(s) URLs executed in one "
-                "call with shared SQLite WAL cache and URL deduplication."
+                _D_QUERIES_OR_URLS
             ),
         ),
     ] = None,
@@ -2219,73 +2803,138 @@ def search_website(
             le=3,
             validation_alias=AliasChoices("auto_open_top", "auto_open"),
             description=(
-                "Number of top authoritative primary URLs (0-3) to auto-open and filter "
-                "after a DuckDuckGo search (or prefix 'open: ')."
+                _D_AUTO_OPEN_TOP
             ),
         ),
     ] = 0,
+    section: Annotated[
+        str | None,
+        Field(
+            default=None,
+            description=(
+                _D_SECTION
+            ),
+        ),
+    ] = None,
+    outline: Annotated[
+        bool,
+        Field(
+            default=True,
+            description=_D_OUTLINE,
+        ),
+    ] = True,
+    ctx: Context | None = None,
 ) -> str:
-    """Search DuckDuckGo (4-6 core terms; pass auto_open_top=1 or 'open: <query>' to auto-open top authoritative primary URL in 1 call), fetch an http(s) webpage/PDF/catalog as Markdown (pass filter_query or inline 'https://... <keywords>' on long pages/PDFs for <=10 KB; include_code=False default), or run up to 10 items via queries_or_urls=[...] (or 'q1 || q2') with SQLite WAL caching, <=9.5 KB slack-redistributed batch budget, and URL deduplication. MANDATORY BEFORE SEARCHING: check whether ./docs/index.md has '## Search keywords' (via compress_context(file_path='docs/index.md', section='Search keywords')). If present and in the project's domain, include 1-3 fitting keywords from '## Search keywords' in every query (1-2 leading vision/scale priority terms for project architecture/UI/scale/workflow queries, or 1-2 technical/methodological terms like primary-source-verification, ISO-NEN-IEC, IETF-RFC, NIST-SP-800, OWASP-ASVS, Python-stdlib for external protocol/RFC/standard/scientific queries instead of abstract vision words like zero-trust; never 0 keywords). Outside the project's domain, search without project keywords."""
-    validated = SearchWebsiteInput(
-        query_or_url=query_or_url,
-        queries_or_urls=queries_or_urls,
-        filter_query=filter_query,
-        include_code=include_code,
-        auto_open_top=auto_open_top,
-    )
-    items: list[str] = []
-    if validated.query_or_url:
-        if "||" in validated.query_or_url or "\n" in validated.query_or_url:
-            for part in re.split(r"\s*\|\|\s*|\r?\n", validated.query_or_url):
-                cleaned_part = part.strip()
-                if cleaned_part and cleaned_part not in items:
-                    items.append(cleaned_part)
-        else:
-            items.append(validated.query_or_url)
-    if validated.queries_or_urls:
-        for batch_item in validated.queries_or_urls:
-            if batch_item not in items:
-                items.append(batch_item)
+    """Search DuckDuckGo or read an http(s) page/PDF via query_or_url / queries_or_urls (outline, then section=).
 
-    items = items[:10]
-    batch_size = len(items)
-    if batch_size == 1:
-        return _execute_single_target(
-            items[0],
-            validated.filter_query,
-            validated.include_code,
-            auto_open_top=validated.auto_open_top,
+    Search DuckDuckGo (4-6 core terms; auto_open_top=1 or 'open: <query>' opens top primary URL in 1 call; result idx n = id rn), or read an http(s) page/PDF outline-first: a URL without filter_query returns an outline (<=1.2 KB, ids u1#1..), then section='u1#3' returns one section (<=3 KB; fetch one more section= if a fact is missing); filter_query keeps keyword filtering; include_code=False default. Or run <=10 items via queries_or_urls=[...] (or 'q1 || q2') with SQLite WAL cache, <=9.5 KB slack budget & URL dedup. CACHE-BEFORE-SEARCH: check ./docs/index.md (filter_query) -> ./docs/web_evidence/ & ./docs/reference/ first; skip live search when an immutable or fresh mutable-90d rule answers the slice, and persist used SOURCED atomic rules (<=25w, 0 prose) to ./docs/web_evidence/NN-slug.md. Check '## Search keywords' in ./docs/index.md: when in-domain include 1-2 reusable domain/standard concepts (ISO-NEN-IEC, IETF-RFC, NIST-SP-800, OWASP-ASVS, Python-stdlib; 0 keywords = NOT SEARCHED); SKOS Instance-Ban & Meta-Word Ban: NEVER send meta-words (zero-trust, no-fake-green) or case-specific proper nouns/IDs/numbers; on 0 hits relax in 1 step; exact RFC 3986 authority domains only."""
+    ctx_tok = evidence_cache.set_active_ctx_roots(evidence_cache.extract_ctx_roots(ctx) if ctx is not None else None)
+    try:
+        validated = SearchWebsiteInput(
+            query_or_url=query_or_url,
+            queries_or_urls=queries_or_urls,
+            filter_query=filter_query,
+            include_code=include_code,
+            auto_open_top=auto_open_top,
+            section=section,
+            outline=outline,
         )
+        items: list[str] = []
+        if validated.query_or_url:
+            if "||" in validated.query_or_url or "\n" in validated.query_or_url:
+                for part in re.split(r"\s*\|\|\s*|\r?\n", validated.query_or_url):
+                    cleaned_part = part.strip()
+                    if cleaned_part and cleaned_part not in items:
+                        items.append(cleaned_part)
+            else:
+                items.append(validated.query_or_url)
+        if validated.queries_or_urls:
+            for batch_item in validated.queries_or_urls:
+                if batch_item not in items:
+                    items.append(batch_item)
+        if not items and validated.section:
+            items.append(validated.section)
 
-    batch_max_blocks = max(8, 32 // batch_size)
-    batch_max_headings = min(20, max(10, 40 // batch_size))
-    batch_max_ddg = max(5, 18 // batch_size) if batch_size >= 3 else 10
-    total_batch_budget = 9400
-    remaining_budget = total_batch_budget - (batch_size - 1) * 7
+        items = items[:10]
+        batch_size = len(items)
+        cli_lim = evidence_cache.get_cli_limits() or {}
+        if batch_size == 1:
+            return _execute_single_target(
+                items[0],
+                validated.filter_query,
+                validated.include_code,
+                max_blocks=cli_lim.get("max_blocks") or 40,
+                max_headings=cli_lim.get("max_headings") or 25,
+                auto_open_top=validated.auto_open_top,
+                max_bytes=cli_lim.get("max_bytes"),
+                section=validated.section,
+                outline=validated.outline,
+            )
 
-    seen_ddg_urls: set[str] = set()
-    outputs: list[str] = []
-    for idx, raw_item in enumerate(items):
-        remaining_items = batch_size - idx
-        item_max_bytes = max(450, remaining_budget // remaining_items)
-        out = _execute_single_target(
-            raw_item,
-            validated.filter_query,
-            validated.include_code,
-            max_blocks=batch_max_blocks,
-            max_headings=batch_max_headings,
-            max_ddg_results=batch_max_ddg,
-            auto_open_top=validated.auto_open_top,
-            max_bytes=item_max_bytes,
+        batch_max_blocks = cli_lim.get("max_blocks") or max(8, 32 // batch_size)
+        batch_max_headings = cli_lim.get("max_headings") or min(20, max(10, 40 // batch_size))
+        batch_max_ddg = max(5, 18 // batch_size) if batch_size >= 3 else 10
+        total_batch_budget = cli_lim.get("max_bytes") or 9400
+        remaining_budget = total_batch_budget - (batch_size - 1) * 7
+
+        batch_has_search = any(
+            not validated.section
+            and not re.match(r"^[ur]\d+(?:#\d+)?(?:\s|$)", it.strip(), re.IGNORECASE)
+            and bool(re.sub(r"^(?:open:|@open\b)\s*", "", it.strip(), flags=re.IGNORECASE).strip())
+            and not _is_url(re.sub(r"^(?:open:|@open\b)\s*", "", it.strip(), flags=re.IGNORECASE).strip())
+            for it in items
         )
-        out = _deduplicate_ddg_batch_output(
-            out, seen_ddg_urls, max_bytes=item_max_bytes
-        )
-        used_bytes = len(out.encode("utf-8"))
-        remaining_budget = max(0, remaining_budget - used_bytes)
-        outputs.append(out)
-    return "\n\n---\n\n".join(outputs)
+        if batch_has_search:
+            _RESULT_IDS.clear()
+
+        seen_ddg_urls: set[str] = set()
+        outputs: list[str] = []
+        neg_tok = evidence_cache.start_batch_neg_cache()
+        try:
+            if not validated.section:
+                evidence_cache.warm_batch_parallel(
+                    items,
+                    validated.filter_query,
+                    validated.include_code,
+                    batch_max_ddg,
+                    validated.auto_open_top,
+                    _warm_batch_item,
+                    _PARALLEL_DEADLINE_S,
+                )
+            for idx, raw_item in enumerate(items):
+                remaining_items = batch_size - idx
+                item_max_bytes = max(450, remaining_budget // remaining_items)
+                out = _execute_single_target(
+                    raw_item,
+                    validated.filter_query,
+                    validated.include_code,
+                    max_blocks=batch_max_blocks,
+                    max_headings=batch_max_headings,
+                    max_ddg_results=batch_max_ddg,
+                    auto_open_top=validated.auto_open_top,
+                    max_bytes=item_max_bytes,
+                    section=validated.section,
+                    outline=validated.outline,
+                    _register_ids=False,
+                )
+                out = _deduplicate_ddg_batch_output(
+                    out, seen_ddg_urls, max_bytes=item_max_bytes
+                )
+                used_bytes = len(out.encode("utf-8"))
+                remaining_budget = max(0, remaining_budget - used_bytes)
+                outputs.append(out)
+        finally:
+            evidence_cache.reset_batch_neg_cache(neg_tok)
+        if batch_has_search:
+            _RESULT_IDS.clear()
+            for out_blk in outputs:
+                _register_result_ids(out_blk, clear=False)
+        return "\n\n---\n\n".join(outputs)
+    finally:
+        evidence_cache.reset_active_ctx_roots(ctx_tok)
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        raise SystemExit(evidence_cache.run_cli(sys.argv[1:], search_website))
     mcp.run()

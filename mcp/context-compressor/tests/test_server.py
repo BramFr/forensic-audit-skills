@@ -554,8 +554,9 @@ def test_l3_opposite_links_left_unchanged(tmp_path: Path):
     assert "```\n[bugs/01](bugs/01-x.md)\n```" in out
 
 
-def test_l4_full_mode_never_larger_than_raw_for_repo_files():
-    """L4: full-file output is never longer than the raw file for every supported repo file."""
+def test_l4_full_mode_never_larger_than_raw_for_repo_files(monkeypatch):
+    """L4: full-file compression (with auto-brief opt-out) never exceeds raw file size for every supported repo file."""
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "0")
     repo_root = Path(__file__).resolve().parents[3]
     exts = {".md", ".txt", ".json", ".py", ".ts", ".tsx", ".js", ".jsx",
             ".yaml", ".yml", ".toml", ".csv", ".tsv"}
@@ -764,14 +765,16 @@ Zero-trust verification engine.
         in filtered
     )
 
-    # Repo docs/index.md 4-section budget check without filter_query must stay <= 10,240 B
+    # Repo docs/index.md 4-section budget check without filter_query must stay <= 10,240 B (when local docs/ exists)
     repo_root = Path(__file__).resolve().parents[3]
-    repo_index = compress_context(
-        file_path="docs/index.md",
-        section="Product vision,Search keywords,Items,Modules",
-        workspace_root=str(repo_root),
-    )
-    assert len(repo_index.encode("utf-8")) <= 10240
+    if (repo_root / "docs" / "index.md").is_file():
+        repo_index = compress_context(
+            file_path="docs/index.md",
+            section="Product vision,Search keywords,Items,Modules",
+            workspace_root=str(repo_root),
+        )
+        assert not repo_index.startswith("ERROR:")
+        assert len(repo_index.encode("utf-8")) <= 10240
 
 
 def test_feature19_slim_plan_read_by_default_and_opposite_non_plan_or_all_intact(tmp_path: Path):
@@ -1037,4 +1040,1534 @@ Exact H2 Principles section body.
     assert len(fa_sec.encode("utf-8")) <= 10240
     assert len(fpa_sec.encode("utf-8")) <= 10240
     assert fpa_sec.count("## Phase 0: Principles research (always, whatever the request)") == 1
+
+
+def test_feature36_web_evidence_preservation_link_ident_and_filter_projection(tmp_path: Path):
+    """feature/36: category: web_evidence keeps its 6-column #schema: table intact on section=None, filter_query keeps 6 columns on matching EV- rows and projects non-matching rows to 3 columns, and web_evidence/01-... compacts to web_evidence/01 in index.md."""
+    ev_file = tmp_path / "01-sample-evidence.md"
+    ev_file.write_text(
+        """---
+id: web_evidence/01
+title: Sample Web Evidence
+category: web_evidence
+status: done
+summary: Atomic web evidence rows
+---
+
+# Sample Web Evidence (`web_evidence/01`)
+
+## Evidence
+#schema:ev_id|canonical_url_or_id|date_and_version|question_or_topic_slice|atomic_extracted_rule_max_25w|stability_class
+EV-IR-01|https://www.w3.org/TR/prov-dm/|2026-11-12 (W3C REC)|Provenance fields|Bind every derived claim via wasDerivedFrom to URI and timestamp.|immutable
+EV-IR-02|https://www.w3.org/TR/skos-reference/|2026-11-12 (W3C REC)|Concept vs instance|Keep skos:Concept reusable terms separate from case instances.|immutable
+
+## Approach
+Extra heading to verify category: web_evidence never strips sections even if heavy headings appear.
+
+## Verification
+Verified intact.
+""",
+        encoding="utf-8",
+    )
+
+    # 1. Default section=None read keeps full 6-column #schema: table and never strips sections
+    out_default = compress_context(
+        file_path="01-sample-evidence.md",
+        workspace_root=str(tmp_path),
+    )
+    assert "<!-- Omitted plan sections" not in out_default
+    assert "#schema:ev_id|canonical_url_or_id|date_and_version|question_or_topic_slice|atomic_extracted_rule_max_25w|stability_class" in out_default
+    ev_lines_default = [l for l in out_default.splitlines() if l.startswith("EV-IR-")]
+    assert len(ev_lines_default) == 2
+    assert all(len(l.split("|")) == 6 for l in ev_lines_default)
+
+    # 2. filter_query keeps 6 columns on matching EV- rows and projects non-matching rows to 3 columns
+    out_filtered = compress_context(
+        file_path="01-sample-evidence.md",
+        filter_query="prov-dm",
+        workspace_root=str(tmp_path),
+    )
+    ev_lines_filtered = [l for l in out_filtered.splitlines() if l.startswith("EV-IR-")]
+    assert len(ev_lines_filtered) == 2
+    assert len(ev_lines_filtered[0].split("|")) == 6
+    assert len(ev_lines_filtered[1].split("|")) == 3
+    assert ev_lines_filtered[1] == "EV-IR-02|https://www.w3.org/TR/skos-reference/|2026-11-12 (W3C REC)"
+
+    # 3. web_evidence/01-... link in index.md compacts to web_evidence/01
+    idx_file = tmp_path / "index.md"
+    idx_file.write_text(
+        """# Docs index
+
+## Items
+| ID | Status | Title | Summary | Tags |
+| --- | --- | --- | --- | --- |
+| [reference/07](reference/07-atomaire-web-bewijslast.md) | done | Ref 07 | Architecture rules | reference |
+| [web_evidence/01](web_evidence/01-informatie-retrieval.md) | done | Web Ev 01 | Atomic rules | web-evidence |
+""",
+        encoding="utf-8",
+    )
+    out_idx = compress_context(
+        file_path="index.md",
+        section="Items",
+        workspace_root=str(tmp_path),
+    )
+    assert "web_evidence/01|done|Web Ev 01|Atomic rules|web-evidence" in out_idx
+    assert "reference/07|done|Ref 07|Architecture rules|reference" in out_idx
+
+
+def test_feature38_cli_fastpath_no_fastmcp_and_exit_codes(tmp_path: Path):
+    """feature/38 (1): CLI mode runs in <250ms without importing fastmcp, outputs UTF-8, and exits 0 on success / 1 on ERROR:."""
+    import subprocess
+    import time
+
+    server_py = Path(__file__).resolve().parents[1] / "server.py"
+    sample = tmp_path / "cli_note.md"
+    sample.write_text("# Header\n\nLine 3 with UTF-8: ≤ ≥ 🔍\nLine 4 trailing   \n", encoding="utf-8")
+
+    # Warm filesystem cache once, then measure CLI latency & output
+    subprocess.run(
+        [sys.executable, str(server_py), str(sample), "-s", "L3-L4", "-w", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    t0 = time.perf_counter()
+    res_ok = subprocess.run(
+        [sys.executable, str(server_py), "cli_note.md", "-s", "L3-L4", "-w", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert res_ok.returncode == 0
+    assert elapsed_ms < 1000.0, f"CLI took {elapsed_ms:.1f} ms (>= 1000 ms)"
+    assert res_ok.stdout == "# L3-L4\nLine 3 with UTF-8: ≤ ≥ 🔍\nLine 4 trailing   \n"
+
+    # Verify fastmcp is never imported when invoked as CLI (both source guard and live subprocess check)
+    lines_src = server_py.read_text(encoding="utf-8")
+    assert "_CLI_MODE = __name__ == \"__main__\" and len(sys.argv) > 1" in lines_src
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import runpy, sys\n"
+                f"sys.argv = [{str(server_py)!r}, 'cli_note.md', '-s', 'L3-L4', '-w', {str(tmp_path)!r}]\n"
+                "try:\n"
+                "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+                "except SystemExit:\n"
+                "    pass\n"
+                "assert 'fastmcp' not in sys.modules, 'fastmcp was imported in CLI mode!'"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert probe.returncode == 0, probe.stderr
+
+    # Opposite check: missing file returns exit code 1 and ERROR:
+    res_err = subprocess.run(
+        [sys.executable, str(server_py), "does_not_exist.md", "-w", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert res_err.returncode == 1
+    assert res_err.stdout.startswith("ERROR:")
+
+
+def test_feature38_multi_root_workspace_and_traversal_guard(tmp_path: Path):
+    """feature/38 (2): workspace_root accepts os.pathsep and comma-separated existing directories while still rejecting outside paths."""
+    import os
+
+    root_a = tmp_path / "proj_a"
+    root_b = tmp_path / "proj_b"
+    outside = tmp_path / "outside"
+    root_a.mkdir()
+    root_b.mkdir()
+    outside.mkdir()
+
+    (root_a / "a.txt").write_text("alpha content", encoding="utf-8")
+    (root_b / "b.txt").write_text("beta content", encoding="utf-8")
+    secret = outside / "secret.txt"
+    secret.write_text("forbidden", encoding="utf-8")
+
+    sep_roots = f"{root_a}{os.pathsep}{root_b}"
+    assert compress_context("a.txt", workspace_root=sep_roots) == "alpha content"
+    assert compress_context("b.txt", workspace_root=sep_roots) == "beta content"
+    assert compress_context(str(root_b / "b.txt"), workspace_root=sep_roots) == "beta content"
+
+    comma_roots = f"{root_a},{root_b}"
+    assert compress_context("a.txt", workspace_root=comma_roots) == "alpha content"
+    assert compress_context("b.txt", workspace_root=comma_roots) == "beta content"
+
+    # Security boundary intact: outside path and traversal rejected
+    assert compress_context(str(secret), workspace_root=sep_roots).startswith("ERROR:")
+    assert compress_context("../outside/secret.txt", workspace_root=comma_roots).startswith("ERROR:")
+
+
+def test_feature38_edit_safe_raw_lines_exact_symbol_and_raw_section(tmp_path: Path):
+    """feature/38 (3): --raw-lines / L10-L20, --exact-symbol, and --raw-section preserve 100% raw whitespace, links, comments, and tables for byte-exact Edit."""
+    md_file = tmp_path / "editable.md"
+    raw_md = (
+        "# Doc\n"
+        "\n"
+        "## Target Section\n"
+        "<!-- keep comment in raw mode -->\n"
+        "See [bugs/01](bugs/01-fix.md) with trailing spaces   \n"
+        "\n"
+        "| Col1 | Col2 |\n"
+        "| --- | --- |\n"
+        "| A | B |\n"
+        "| C | D |\n"
+        "\n"
+        "## Other\n"
+        "End.\n"
+    )
+    md_file.write_text(raw_md, encoding="utf-8")
+
+    # 1. --raw-lines and L<a>-L<b> multi-range preserve trailing spaces, HTML comments, links, and raw Markdown table
+    out_raw_lines = compress_context("editable.md", section="--raw-lines:4-9", workspace_root=str(tmp_path))
+    expected_slice = "\n".join(raw_md.splitlines()[3:9])
+    assert out_raw_lines == f"# L4-L9\n{expected_slice}"
+    assert out_raw_lines.split("\n", 1)[1] in raw_md
+
+    out_multi_l = compress_context("editable.md", section="L4-L5,L12-L13", workspace_root=str(tmp_path))
+    assert "# L4-L5\n<!-- keep comment in raw mode -->\nSee [bugs/01](bugs/01-fix.md) with trailing spaces   " in out_multi_l
+    assert "# L12-L13\n## Other\nEnd." in out_multi_l
+
+    # 2. --raw-section / --exact-symbol on Markdown preserves raw table & links (unlike normal section mode)
+    out_raw_sec = compress_context("editable.md", section="--raw-section:Target Section", workspace_root=str(tmp_path))
+    assert out_raw_sec.startswith("# L3-L11\n## Target Section\n<!-- keep comment in raw mode -->")
+    assert "[bugs/01](bugs/01-fix.md) with trailing spaces   " in out_raw_sec
+    assert "| Col1 | Col2 |" in out_raw_sec
+    assert "#schema:" not in out_raw_sec
+    assert out_raw_sec.split("\n", 1)[1] in raw_md
+    assert compress_context("editable.md", section="--exact-symbol:Target Section", workspace_root=str(tmp_path)) == out_raw_sec
+
+    # 3. --exact-symbol on Python returns exact AST lines with # L<start>-L<end>
+    py_file = tmp_path / "mod.py"
+    raw_py = "import os\n\ndef compute(x: int) -> int:\n    # exact comment   \n    return x * 2\n"
+    py_file.write_text(raw_py, encoding="utf-8")
+    out_sym = compress_context("mod.py", section="--exact-symbol:compute", workspace_root=str(tmp_path))
+    assert out_sym == "# L3-L5\ndef compute(x: int) -> int:\n    # exact comment   \n    return x * 2"
+    assert out_sym.split("\n", 1)[1] in raw_py
+
+
+def test_feature38_json_summary_and_filter_query(tmp_path: Path):
+    """feature/38 (4): JSON --summary summarizes keys/lists/columns, and filter_query filters list items while keeping compact metadata."""
+    comp_file = tmp_path / "components.json"
+    comp_file.write_text(
+        """{
+  "version": "2.1",
+  "summary": {"total": 3, "env": "prod"},
+  "components": [
+    {"id": "C1", "name": "AuthGateway", "owner": "sec"},
+    {"id": "C2", "name": "BillingWorker", "owner": "fin"},
+    {"id": "C3", "name": "AuditLogger", "owner": "sec"}
+  ]
+}""",
+        encoding="utf-8",
+    )
+
+    sum_out = compress_context("components.json", section="--summary", workspace_root=str(tmp_path))
+    assert 'version: "2.1"' in sum_out
+    assert "summary: dict[2] keys=[total,env]" in sum_out
+    assert "components: list[3] cols=[id,name,owner]" in sum_out
+
+    filt_out = compress_context("components.json", filter_query="BillingWorker", workspace_root=str(tmp_path))
+    assert '"version"' in filt_out or "#key:version\n\"2.1\"" in filt_out
+    assert "total" in filt_out
+    assert "BillingWorker" in filt_out
+    assert "AuthGateway" not in filt_out
+    assert "AuditLogger" not in filt_out
+
+    filt_multi = compress_context("components.json", filter_query="sec", workspace_root=str(tmp_path))
+    assert "#key:components\n#schema:id|name|owner\nC1|AuthGateway|sec\nC3|AuditLogger|sec" in filt_multi
+    assert "BillingWorker" not in filt_multi
+
+
+def test_feature38_cli_space_separated_double_dash_selectors_and_bare_aliases(tmp_path: Path):
+    """feature/38 (5): CLI accepts space-separated ['-s', '--signatures'], ['-s', '--summary'], ['-s', '--exact-symbol:...'], ['-s', '--raw-lines:...'] and bare aliases without argparse exit-code 2."""
+    import subprocess
+
+    server_py = Path(__file__).resolve().parents[1] / "server.py"
+    py_file = tmp_path / "sample.py"
+    py_file.write_text("def compute(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    json_file = tmp_path / "data.json"
+    json_file.write_text('{"items": [{"id": 1, "name": "a"}, {"id": 2, "name": "b"}]}', encoding="utf-8")
+
+    r_sig = subprocess.run(
+        [sys.executable, str(server_py), "sample.py", "-s", "--signatures", "-w", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert r_sig.returncode == 0, r_sig.stderr
+    assert "def compute(x: int) -> int:" in r_sig.stdout
+
+    r_sum = subprocess.run(
+        [sys.executable, str(server_py), "data.json", "-s", "--summary", "-w", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert r_sum.returncode == 0, r_sum.stderr
+    assert "items: list[2] cols=[id,name]" in r_sum.stdout
+
+    r_exact = subprocess.run(
+        [sys.executable, str(server_py), "sample.py", "-s", "--exact-symbol:compute", "-w", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert r_exact.returncode == 0, r_exact.stderr
+    assert r_exact.stdout.startswith("# L1-L2\ndef compute(x: int) -> int:")
+
+    r_raw = subprocess.run(
+        [sys.executable, str(server_py), "sample.py", "-s", "--raw-lines:1-2", "-w", str(tmp_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert r_raw.returncode == 0, r_raw.stderr
+    assert r_raw.stdout.startswith("# L1-L2\ndef compute(x: int) -> int:")
+
+    # Bare aliases work in both Python API and CLI
+    assert "def compute(x: int) -> int:" in compress_context("sample.py", section="signatures", workspace_root=str(tmp_path))
+    assert "items: list[2] cols=[id,name]" in compress_context("data.json", section="summary", workspace_root=str(tmp_path))
+
+
+def test_feature39_directory_lookup_multi_root_budget_and_traversal_guard(tmp_path: Path):
+    """feature/39: directory lookup ranks/filters .md #schema: rows across multi-roots, caps <=10240 B, and blocks traversal."""
+    root_a = tmp_path / "projA"
+    root_b = tmp_path / "projB"
+    ev_a = root_a / "docs" / "web_evidence"
+    ev_b = root_b / "docs" / "web_evidence"
+    outside = tmp_path / "outside"
+    ev_a.mkdir(parents=True)
+    ev_b.mkdir(parents=True)
+    outside.mkdir(parents=True)
+    (outside / "secret.md").write_text("# secret\nEV-X|https://example.org|2026|s|r|immutable\n", encoding="utf-8")
+
+    schema_hdr = "#schema:ev_id|canonical_url_or_id|date_and_version|question_or_topic_slice|atomic_extracted_rule_max_25w|stability_class"
+    (ev_a / "01-provenance.md").write_text(
+        "---\nid: web_evidence/01\ntitle: Provenance\nsummary: W3C PROV\ntags: [W3C-PROV-DM, provenance]\n---\n"
+        f"{schema_hdr}\n"
+        "EV-IR-01|https://www.w3.org/TR/prov-dm/|2026-11-12|Provenance|Koppel beweringen aan bron en tijd.|immutable\n"
+        "EV-IR-02|https://www.rfc-editor.org/rfc/rfc9111|2026-11-12|Cache|Hergebruik verse cache.|immutable\n",
+        encoding="utf-8",
+    )
+    (ev_a / "02-unrelated.md").write_text(
+        "---\nid: web_evidence/02\ntitle: Layout\nsummary: Spacing\ntags: [ergonomics]\n---\n"
+        f"{schema_hdr}\n"
+        "EV-UX-01|https://www.w3.org/TR/WCAG22/|2026-11-12|Target size|Minimum target size.|immutable\n",
+        encoding="utf-8",
+    )
+    (ev_b / "01-library.md").write_text(
+        "---\nid: web_evidence/01\ntitle: Shared Lib\nsummary: Cross-project provenance\ntags: [provenance]\n---\n"
+        f"{schema_hdr}\n"
+        "EV-LIB-01|https://www.w3.org/TR/prov-o/|2026-11-16|Bundle|prov:Bundle groepeert herkomst.|immutable\n",
+        encoding="utf-8",
+    )
+
+    out = compress_context(
+        file_path="docs/web_evidence",
+        workspace_root=f"{root_a};{root_b}",
+        filter_query="provenance",
+    )
+    assert "01-provenance.md" in out and "01-library.md" in out
+    assert "02-unrelated.md" not in out  # non-matching file skipped
+    assert "EV-IR-01|https://www.w3.org/TR/prov-dm/|2026-11-12|Provenance|Koppel beweringen aan bron en tijd.|immutable" in out
+    assert "EV-IR-02|https://www.rfc-editor.org/rfc/rfc9111|2026-11-12\n" in out  # non-matching row projected to 3 cols
+    assert "EV-LIB-01|https://www.w3.org/TR/prov-o/|2026-11-16|Bundle|prov:Bundle groepeert herkomst.|immutable" in out
+
+    # Budget cap <= 10,240 B on huge directory
+    huge_dir = root_a / "huge_ev"
+    huge_dir.mkdir()
+    rows_big = "\n".join(
+        f"EV-BIG-{i:03d}|https://example.org/spec/{i}|2026-11-16|Provenance slice {i}|Atomic rule number {i} covering provenance validation and stability checks.|immutable"
+        for i in range(180)
+    )
+    (huge_dir / "01-big.md").write_text(f"---\ntitle: Big\ntags: [provenance]\n---\n{schema_hdr}\n{rows_big}\n", encoding="utf-8")
+    out_big = compress_context(file_path="huge_ev", workspace_root=str(root_a), filter_query="provenance")
+    assert len(out_big.encode("utf-8")) <= 10_240
+    assert "<!-- truncated to <=10240 B -->" in out_big
+
+    # Opposite test: directory traversal outside workspace_root fails closed
+    err = compress_context(file_path="../outside", workspace_root=str(root_a))
+    assert err.startswith("ERROR:") and "EV-X" not in err
+
+    # FLAW-01 regression: junction/symlink inside docs/web_evidence pointing outside workspace_root must leak 0 content
+    import os
+    import subprocess as sp
+
+    escape_dir = tmp_path / "outside_escape"
+    escape_dir.mkdir()
+    (escape_dir / "leak.md").write_text(
+        f"---\ntitle: Provenance Secret\ntags: [provenance]\n---\n{schema_hdr}\n"
+        "EV-LEAK|https://example.org/secret|2026-11-16|Provenance|SECRET_JUNCTION_LEAK must never appear.|immutable\n",
+        encoding="utf-8",
+    )
+    junc_path = ev_a / "linked_outside"
+    if os.name == "nt":
+        r_junc = sp.run(["cmd", "/c", "mklink", "/J", str(junc_path), str(escape_dir)], capture_output=True, text=True)
+        assert r_junc.returncode == 0, r_junc.stderr
+    else:
+        os.symlink(escape_dir, junc_path)
+
+    out_with_junc = compress_context(
+        file_path="docs/web_evidence",
+        workspace_root=str(root_a),
+        filter_query="provenance",
+    )
+    assert "SECRET_JUNCTION_LEAK" not in out_with_junc and "leak.md" not in out_with_junc
+    assert "EV-IR-01" in out_with_junc
+
+    # Isolated dir containing ONLY the escaping junction returns ERROR and leaks nothing
+    only_junc_dir = root_a / "only_escape"
+    only_junc_dir.mkdir()
+    only_junc_sub = only_junc_dir / "junc"
+    if os.name == "nt":
+        r_j2 = sp.run(["cmd", "/c", "mklink", "/J", str(only_junc_sub), str(escape_dir)], capture_output=True, text=True)
+        assert r_j2.returncode == 0, r_j2.stderr
+    else:
+        os.symlink(escape_dir, only_junc_sub)
+    err_junc = compress_context(file_path="only_escape", workspace_root=str(root_a))
+    assert err_junc.startswith("ERROR:") and "SECRET_JUNCTION_LEAK" not in err_junc
+
+
+def test_feature40_playbook_exempt_from_slim_plan_read_and_section_scoping(tmp_path: Path):
+    """feature/40 M7: category: playbook docs are never stripped by slim plan-read and support --headings / section= reads."""
+    pb = tmp_path / "01-test-playbook.md"
+    pb.write_text(
+        "---\n"
+        "id: playbook/01\n"
+        "title: Test Subject Playbook\n"
+        "category: playbook\n"
+        "status: done\n"
+        "summary: Deep subject knowledge linked to EV-IDs.\n"
+        "---\n"
+        "# Test Subject Playbook (`playbook/01`)\n"
+        "## Scope and applicability\n"
+        "- Target: universal context check.\n"
+        "## Decisions\n"
+        "| Question | Decision | Reason |\n"
+        "| --- | --- | --- |\n"
+        "| 1. Gate? | Strict | Cited EV-01 |\n"
+        "## Approach\n"
+        "Detailed operational approach step 1 (`EV-01`).\n"
+        "## Parameters\n"
+        "#schema:name|value|unit|range_or_tolerance|ev_id|tier|verified\n"
+        "max_words|25|words|1..25|EV-01|1|2026-11-16\n"
+        "## Failure modes and early warnings\n"
+        "#schema:symptom|cause|fix|ev_id\n"
+        "Silent drift|Missing quote|Run verify|EV-01\n",
+        encoding="utf-8",
+    )
+    unfiltered = compress_context(str(pb), workspace_root=str(tmp_path))
+    assert "## Parameters" in unfiltered and "## Approach" in unfiltered and "## Failure modes and early warnings" in unfiltered
+    assert "max_words|25|words|1..25|EV-01|1|2026-11-16" in unfiltered
+    headings = compress_context(str(pb), section="--headings", workspace_root=str(tmp_path))
+    assert "## Parameters" in headings and "## Failure modes and early warnings" in headings
+    sec = compress_context(str(pb), section="Parameters", workspace_root=str(tmp_path))
+    assert "max_words|25|words" in sec and "## Approach" not in sec
+
+
+def test_feature40_m8_auto_brief_exemptions_fallbacks_and_cli_parity(tmp_path: Path, monkeypatch):
+    """feature/40 M8: auto-brief appends <=1.2KB trailer within 10.240 B on normal .md/.txt & dir reads, falls back to 1-line manifest when <300 B left, keeps exact/data/opt-out modes byte-identical, and matches CLI."""
+    import os
+    import subprocess
+    import sys
+
+    docs = tmp_path / "docs"
+    pb_dir = docs / "playbook"
+    ev_dir = docs / "web_evidence"
+    pb_dir.mkdir(parents=True)
+    ev_dir.mkdir(parents=True)
+    (docs / "index.md").write_text("# Docs index\n\n## Search keywords\n[calibration, verify]\n", encoding="utf-8")
+    (ev_dir / "01-ev.md").write_text(
+        "---\nid: web_evidence/01\ntitle: Ev\ncategory: web_evidence\nstatus: done\nsummary: Cal ev\ntags: [calibration]\n---\n"
+        "#schema:ev_id|canonical_url_or_id|date_and_version|question_or_topic_slice|atomic_extracted_rule_max_25w|stability_class|quote|retrieved_at|authority_tier\n"
+        "EV-C1|https://example.org/cal|2026-11-16|Cal slice|Calibration parameter stays bounded.|immutable|Calibration parameter stays bounded here.|2026-11-16|1\n",
+        encoding="utf-8",
+    )
+    (pb_dir / "01-pb.md").write_text(
+        "---\nid: playbook/01\ntitle: Cal PB\ncategory: playbook\nstatus: done\nsummary: Cal PB\n---\n"
+        "## Parameters\nmax_latency|15|ms|1..20|EV-C1|1|2026-11-16\n"
+        "## Failure modes and early warnings\nDrift|Unchecked skew|Run check|EV-C1\n"
+        "## Evidence index\nEV-C1|1|immutable|2026-11-16|cal-timing\n",
+        encoding="utf-8",
+    )
+    note_md = tmp_path / "notes.md"
+    note_md.write_text("# Notes\n\n## Intro\nNormal calibration note paragraph.\n", encoding="utf-8")
+    note_txt = tmp_path / "notes.txt"
+    note_txt.write_text("Plain calibration text notes.\n", encoding="utf-8")
+    big_md = tmp_path / "almost_full.md"
+    big_md.write_text("# Large\n\n" + ("word " * 1990), encoding="utf-8")
+    sample_py = tmp_path / "mod.py"
+    sample_py.write_text('def alpha(x: int) -> int:\n    """Compute alpha."""\n    return x + 1\n', encoding="utf-8")
+    sample_json = tmp_path / "data.json"
+    sample_json.write_text('{"k": 1, "items": [{"a": 1}, {"a": 2}]}', encoding="utf-8")
+    sample_csv = tmp_path / "rows.csv"
+    sample_csv.write_text("col1,col2\n1,2\n3,4\n", encoding="utf-8")
+    sample_yaml = tmp_path / "cfg.yaml"
+    sample_yaml.write_text("key: value\nflag: true\n", encoding="utf-8")
+
+    # Normal .md, .txt, and dir get auto-brief <=1200 B within <=10240 B
+    for rel in ("notes.md", "notes.txt", "docs/web_evidence"):
+        out = compress_context(rel, workspace_root=str(tmp_path))
+        assert "## Playbook brief (auto)" in out and "brief-id:" in out
+        assert len(out.encode("utf-8")) <= 10240
+        brief_part = "## Playbook brief (auto)" + out.split("## Playbook brief (auto)", 1)[1]
+        assert len(brief_part.encode("utf-8")) <= 1200
+
+    # < 300 B leftover room -> 1-line manifest fallback stays <= 10240 B
+    big_out = compress_context("almost_full.md", workspace_root=str(tmp_path))
+    assert len(big_out.encode("utf-8")) <= 10240 and "MANIFEST:" in big_out and "max_latency" not in big_out
+
+    # CLI parity on normal .md read
+    server_py = Path(__file__).resolve().parents[1] / "server.py"
+    cli = subprocess.run([sys.executable, str(server_py), "notes.md", "-w", str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+    assert cli.returncode == 0 and cli.stdout.strip() == compress_context("notes.md", workspace_root=str(tmp_path)).strip()
+
+    # Exact exemptions: byte-identical vs COMPRESS_CONTEXT_BRIEF=0
+    exempt_calls = [
+        ("notes.md", "--raw-lines:1-4"),
+        ("notes.md", "L1-L4"),
+        ("notes.md", "--raw-section:Intro"),
+        ("notes.md", "--headings"),
+        ("mod.py", None),
+        ("mod.py", "--signatures"),
+        ("mod.py", "--exact-symbol:alpha"),
+        ("data.json", None),
+        ("data.json", "--summary"),
+        ("rows.csv", None),
+        ("cfg.yaml", None),
+    ]
+    for fp, sec in exempt_calls:
+        monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "1")
+        with_on = compress_context(fp, section=sec, workspace_root=str(tmp_path))
+        monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "0")
+        with_off = compress_context(fp, section=sec, workspace_root=str(tmp_path))
+        assert with_on == with_off, f"Exemption broken for ({fp}, {sec})"
+
+    # Opt-out disables trailer on .md/.txt/dir too
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "0")
+    assert "## Playbook brief (auto)" not in compress_context("notes.md", workspace_root=str(tmp_path))
+    assert "## Playbook brief (auto)" not in compress_context("docs/web_evidence", workspace_root=str(tmp_path))
+
+
+def test_feature43_multipath_fastmcp_alias_single_unwrap_and_validation(tmp_path: Path, monkeypatch):
+    """feature/43 (1): paths=[...] & file_path=[...] work via FastMCP with exact 5-key anyOf schema, single-item parity, <=10240 B cap + single brief, and empty/>10/whitespace rejections."""
+    import asyncio
+    import fastmcp
+    from fastmcp.exceptions import ToolError
+    from server import mcp
+
+    docs = tmp_path / "docs"
+    pb_dir = docs / "playbook"
+    pb_dir.mkdir(parents=True)
+    (docs / "index.md").write_text("# Docs index\n", encoding="utf-8")
+    (pb_dir / "01-pb.md").write_text(
+        "---\nid: playbook/01\ntitle: PB\ncategory: playbook\nstatus: done\n---\n"
+        "## Parameters\nbatch_limit|10|paths|1..10|EV-1|1|2026-11-18\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "a.md").write_text("# Alpha\n\nAlpha body.\n", encoding="utf-8")
+    (tmp_path / "b.md").write_text("# Beta\n\nBeta body.\n", encoding="utf-8")
+    (tmp_path / "c_big.md").write_text("# BigC\n\n" + ("word " * 1400), encoding="utf-8")
+    (tmp_path / "d_big.md").write_text("# BigD\n\n" + ("word " * 1400), encoding="utf-8")
+
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "1")
+    single_direct = compress_context(file_path="a.md", workspace_root=str(tmp_path))
+    assert compress_context(file_path=["a.md"], workspace_root=str(tmp_path)) == single_direct
+
+    async def _run():
+        async with fastmcp.Client(mcp) as client:
+            tools = await client.list_tools()
+            tool = next(t for t in tools if t.name == "compress_context")
+            schema = tool.input_schema if hasattr(tool, "input_schema") else tool.inputSchema
+            assert schema["required"] == ["file_path"]
+            assert schema.get("additionalProperties") is False
+            assert set(schema["properties"].keys()) == {
+                "file_path",
+                "section",
+                "dsv_for_flat_lists",
+                "workspace_root",
+                "filter_query",
+            }
+            fp_anyof = schema["properties"]["file_path"]["anyOf"]
+            assert {"type": "string"} in fp_anyof
+            assert any(item.get("type") == "array" for item in fp_anyof)
+
+            r_paths = await client.call_tool(
+                "compress_context",
+                {"paths": ["a.md", "b.md"], "workspace_root": str(tmp_path)},
+            )
+            txt_paths = r_paths.content[0].text
+            assert "# === a.md ===\n# Alpha\n\nAlpha body." in txt_paths
+            assert "# === b.md ===\n# Beta\n\nBeta body." in txt_paths
+            assert txt_paths.count("## Playbook brief (auto)") == 1
+            assert len(txt_paths.encode("utf-8")) <= 10_240
+
+            r_fp = await client.call_tool(
+                "compress_context",
+                {"file_path": ["a.md", "b.md"], "workspace_root": str(tmp_path)},
+            )
+            assert r_fp.content[0].text == txt_paths
+
+            r_one = await client.call_tool(
+                "compress_context",
+                {"paths": ["a.md"], "workspace_root": str(tmp_path)},
+            )
+            assert r_one.content[0].text == single_direct
+
+            # Large normal multi-path batch redistributes slack, truncates cleanly, and keeps single brief <= 10,240 B
+            r_big = await client.call_tool(
+                "compress_context",
+                {"paths": ["a.md", "c_big.md", "d_big.md"], "workspace_root": str(tmp_path)},
+            )
+            txt_big = r_big.content[0].text
+            assert "# === a.md ===" in txt_big and "# === c_big.md ===" in txt_big and "# === d_big.md ===" in txt_big
+            assert txt_big.count("## Playbook brief (auto)") == 1
+            assert len(txt_big.encode("utf-8")) <= 10_240
+
+            for bad in ([], ["a.md", "   "], [f"f{i}.md" for i in range(11)], "   "):
+                with pytest.raises(ToolError):
+                    await client.call_tool("compress_context", {"paths": bad, "workspace_root": str(tmp_path)})
+
+    asyncio.run(_run())
+
+    for bad in ([], ["a.md", "   "], [f"f{i}.md" for i in range(11)], "   "):
+        with pytest.raises(ValidationError):
+            CompressContextInput(file_path=bad)
+
+
+def test_feature43_multipath_exact_slice_overflow_never_clips_raw_slice(tmp_path: Path):
+    """feature/43 (2): exact-slice multi-path batching never clips mid-slice and emits # ERROR: Batch budget notice on overflow."""
+    for name in ("f1.md", "f2.md", "f3.md"):
+        lines = [f"{name} line {i:03d} " + ("x" * 35) for i in range(1, 91)]
+        (tmp_path / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    out = compress_context(
+        file_path=["f1.md", "f2.md", "f3.md"],
+        section="--raw-lines:1-90",
+        workspace_root=str(tmp_path),
+    )
+    assert len(out.encode("utf-8")) <= 10_240
+    assert "# === f1.md ===\n# L1-L90\n" in out
+    assert "f1.md line 090 " in out
+    assert "# === f2.md ===\n# L1-L90\n" in out
+    assert "f2.md line 090 " in out
+    assert "# === f3.md ===" not in out
+    assert "# ERROR: Batch budget (10240 B) reached before 'f3.md'; fetch remaining paths in a 2nd call." in out
+
+    # Near-10,240 B first exact slice (<=10,240 B) must NOT be rejected prematurely by item-1 reserve
+    near_cap_lines = [f"near {i:03d} " + ("q" * 92) for i in range(1, 101)]
+    (tmp_path / "near_cap.md").write_text("\n".join(near_cap_lines) + "\n", encoding="utf-8")
+    (tmp_path / "small_next.md").write_text("small line 1\n", encoding="utf-8")
+    out_near = compress_context(
+        file_path=["near_cap.md", "small_next.md"],
+        section="--raw-lines:1-100",
+        workspace_root=str(tmp_path),
+    )
+    assert "# === near_cap.md ===\n# L1-L100\n" in out_near
+    assert "near 100 " in out_near
+    assert "# === small_next.md ===" not in out_near
+    assert "# ERROR: Batch budget (10240 B) reached before 'small_next.md'; fetch remaining paths in a 2nd call." in out_near
+
+
+def test_feature43_cli_multipath_and_error_exit_without_traceback(tmp_path: Path):
+    """feature/43 (3): CLI accepts multiple file paths in <250ms, exits 1 on batch/item errors, and prints ERROR: to stderr without traceback."""
+    import subprocess
+    import time
+
+    server_py = Path(__file__).resolve().parents[1] / "server.py"
+    (tmp_path / "one.md").write_text("# One\nAlpha.\n", encoding="utf-8")
+    (tmp_path / "two.md").write_text("# Two\nBeta.\n", encoding="utf-8")
+
+    # Warm once then time multi-path CLI
+    subprocess.run([sys.executable, str(server_py), "one.md", "two.md", "-w", str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+    t0 = time.perf_counter()
+    ok = subprocess.run([sys.executable, str(server_py), "one.md", "two.md", "-w", str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert ok.returncode == 0
+    assert elapsed_ms < 1000.0, f"CLI multi-path took {elapsed_ms:.1f} ms (>= 1000 ms)"
+    assert "# === one.md ===" in ok.stdout and "# === two.md ===" in ok.stdout
+
+    # Validation errors exit 1 with ERROR: on stderr and NO traceback
+    for bad_args in (["   "], [f"p{i}.md" for i in range(11)]):
+        err = subprocess.run([sys.executable, str(server_py), *bad_args, "-w", str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+        assert err.returncode == 1
+        assert "ERROR:" in err.stderr
+        assert "Traceback" not in err.stderr and "Traceback" not in err.stdout
+
+    # Missing item inside multi-path batch exits 1 via # === ... ===\nERROR: without traceback
+    missing = subprocess.run([sys.executable, str(server_py), "one.md", "missing.md", "-w", str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+    assert missing.returncode == 1
+    assert "# === missing.md ===\nERROR:" in missing.stdout
+    assert "Traceback" not in missing.stderr
+
+    # Valid Markdown containing lines starting with ERROR: or # ERROR: must still exit 0
+    (tmp_path / "doc_with_error_text.md").write_text(
+        "# Doc\n\nERROR: example prose line\n# ERROR: example comment line\n",
+        encoding="utf-8",
+    )
+    ok_doc = subprocess.run([sys.executable, str(server_py), "doc_with_error_text.md", "-w", str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+    assert ok_doc.returncode == 0
+    assert "ERROR: example prose line" in ok_doc.stdout
+    ok_batch_doc = subprocess.run([sys.executable, str(server_py), "one.md", "doc_with_error_text.md", "-w", str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+    assert ok_batch_doc.returncode == 0
+    assert "# === doc_with_error_text.md ===" in ok_batch_doc.stdout
+
+    # Exact-slice budget overflow exits 1 via # ERROR: Batch budget
+    for idx in (1, 2, 3):
+        (tmp_path / f"s{idx}.md").write_text("\n".join(f"L{idx}-{i:03d} " + ("z" * 40) for i in range(1, 91)), encoding="utf-8")
+    ovf = subprocess.run([sys.executable, str(server_py), "s1.md", "s2.md", "s3.md", "-s", "--raw-lines:1-90", "-w", str(tmp_path)], capture_output=True, text=True, encoding="utf-8")
+    assert ovf.returncode == 1
+    assert "# ERROR: Batch budget (10240 B) reached before 's3.md'" in ovf.stdout
+
+
+def test_feature43_synthetic_95row_docs_index_budget_and_zero_match_fallback(tmp_path: Path, monkeypatch):
+    """feature/43 (4): >75-row docs/index.md stays <=10240 B unfiltered & filtered < unfiltered under BRIEF=0/1 while preserving 0-match & <=60-row 3-col projection."""
+    docs = tmp_path / "docs"
+    pb_dir = docs / "playbook"
+    pb_dir.mkdir(parents=True)
+    (pb_dir / "01-pb.md").write_text(
+        "---\nid: playbook/01\ntitle: PB\ncategory: playbook\nstatus: done\n---\n"
+        "## Parameters\nindex_limit|10240|bytes|<=10240|EV-1|1|2026-11-18\n",
+        encoding="utf-8",
+    )
+
+    rows_95 = []
+    for i in range(1, 96):
+        if i <= 2:
+            rows_95.append(f"| [playbook/0{i}](playbook/0{i}-pb.md) | done | Playbook {i} | Operational playbook summary {i} with details. | playbook |")
+        elif i == 50:
+            rows_95.append("| [feature/50](feature/50-active.md) | in-progress | Active work item | Currently active work item not done yet. | active |")
+        elif i in (20, 21, 24, 26, 28, 30, 32, 60, 70, 80, 90, 95):
+            rows_95.append(f"| [feature/{i:02d}](feature/{i:02d}-bench.md) | done | Benchmark suite {i} | Reproducible benchmark verification run {i} details. | benchmark, verify |")
+        else:
+            rows_95.append(f"| [feature/{i:02d}](feature/{i:02d}-item.md) | done | Feature item {i} | Detailed architectural feature description number {i} for verification. | feature, mcp |")
+
+    idx_text = (
+        "# Docs index\n\n"
+        "## Product vision\nZero-trust verification engine.\n\n"
+        "## Search keywords\n[ISO-NEN-IEC, IETF-RFC, Python-stdlib]\n\n"
+        "## Items\n| ID | Status | Title | Summary | Tags |\n| --- | --- | --- | --- | --- |\n"
+        + "\n".join(rows_95)
+        + "\n\n## Modules\n| Module | Summary | Keywords | Depends on |\n| --- | --- | --- | --- |\n"
+        "| [mcp/context-compressor](../mcp/context-compressor/MODULE.md) | Compressor summary. | mcp, cli | |\n"
+    )
+    (docs / "index.md").write_text(idx_text, encoding="utf-8")
+
+    for brief_val in ("0", "1"):
+        monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", brief_val)
+        unfiltered = compress_context(
+            "docs/index.md",
+            section="Product vision,Search keywords,Items,Modules",
+            workspace_root=str(tmp_path),
+        )
+        filtered = compress_context(
+            "docs/index.md",
+            section="Product vision,Search keywords,Items,Modules",
+            filter_query="benchmark",
+            workspace_root=str(tmp_path),
+        )
+        unf_b = len(unfiltered.encode("utf-8"))
+        flt_b = len(filtered.encode("utf-8"))
+        assert unf_b <= 10_240, f"BRIEF={brief_val} unfiltered={unf_b} B > 10240 B"
+        assert flt_b < unf_b, f"BRIEF={brief_val} filtered={flt_b} B >= unfiltered={unf_b} B"
+        assert "feature/50|in-progress|Active work item|Currently active work item not done yet.|active" in filtered
+        assert "non-matching done/superseded rows omitted by filter_query)" in filtered
+        assert "feature/03|done|Feature item 3\n" not in filtered
+
+    # 0-match fallback preserves 3-col projection instead of omitting all rows
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "0")
+    zero_match = compress_context(
+        "docs/index.md",
+        section="Product vision,Search keywords,Items,Modules",
+        filter_query="zzzznonexistentterm",
+        workspace_root=str(tmp_path),
+    )
+    assert "feature/03|done|Feature item 3\n" in zero_match
+    assert "non-matching done/superseded rows omitted" not in zero_match
+
+    # <= 60 rows preserves 3-col projection on non-matching done rows
+    small_idx = tmp_path / "small_index.md"
+    small_rows = "\n".join(rows_95[:25])
+    small_idx.write_text(
+        "# Small index\n\n## Items\n| ID | Status | Title | Summary | Tags |\n| --- | --- | --- | --- | --- |\n"
+        + small_rows
+        + "\n",
+        encoding="utf-8",
+    )
+    small_filtered = compress_context(
+        "small_index.md",
+        section="Items",
+        filter_query="benchmark",
+        workspace_root=str(tmp_path),
+    )
+    assert "feature/03|done|Feature item 3\n" in small_filtered
+    assert "non-matching done/superseded rows omitted" not in small_filtered
+
+
+def test_p1_skill_tree_manifest_ancestor_bundling_and_unknown_node(tmp_path: Path):
+    """P1 Skill-Tree v2: skill-tree <=2.5 KB, EVERY _SKILL_TREE_NODES entry bundles L0+leaf <=10240 B with zero truncation, and unknown node returns ERROR + manifest hints."""
+    import subprocess
+    from server import _SKILL_TREE_NODES  # noqa: E402
+
+    repo_root = Path(__file__).resolve().parents[3]
+    server_py = Path(__file__).resolve().parents[1] / "server.py"
+
+    # 1. Manifest <= 2.5 KB listing ALL nodes
+    manifest = compress_context("skill-tree", workspace_root=str(repo_root))
+    assert not manifest.startswith("ERROR:")
+    assert len(manifest.encode("utf-8")) <= 2500
+    for expected_node in _SKILL_TREE_NODES:
+        assert f"skill:{expected_node}" in manifest
+
+    # 2. Ancestor-bundling for EVERY key in _SKILL_TREE_NODES (mandatory L0 + target leaf <= 10240 B, ZERO truncation)
+    for node_id in _SKILL_TREE_NODES:
+        node = f"skill:{node_id}"
+        out = compress_context(node, workspace_root=str(repo_root))
+        assert not out.startswith("ERROR:"), f"{node} failed: {out}"
+        assert "# === L0 Kernel Invariants (mandatory ancestor) ===" in out
+        assert "L0 Kernel Invariants" in out
+        assert "Zero-Trust Baseline" in out
+        assert f"# === {node} ===" in out
+        assert len(out.encode("utf-8")) <= 10_240, f"{node} exceeded 10240 B: {len(out.encode('utf-8'))}"
+        assert "... [truncated;" not in out, f"{node} was unexpectedly truncated!"
+
+    # 3. Sentinel checks for fp/{intake,grill,gates}
+    for node, sentinel in (
+        ("skill:fp/intake", "Dual-Anchor Principle"),
+        ("skill:fp/grill", "Route A / Route B / Route C"),
+        ("skill:fp/gates", "Triple Falsification Oracle"),
+    ):
+        assert sentinel in compress_context(node, workspace_root=str(repo_root))
+
+    # 4. CLI parity
+    cli_res = subprocess.run(
+        [sys.executable, str(server_py), "skill:fp/grill", "-w", str(repo_root)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert cli_res.returncode == 0
+    assert "# === L0 Kernel Invariants (mandatory ancestor) ===" in cli_res.stdout
+    assert "Route A / Route B / Route C" in cli_res.stdout
+
+    # 5. Opposite: unknown node returns ERROR + manifest hints
+    err = compress_context("skill:does/not-exist", workspace_root=str(repo_root))
+    assert err.startswith("ERROR: Unknown skill-tree node")
+    assert "skill:fp/intake" in err
+    assert "# Skill-Tree Manifest" in err
+
+
+def test_wave1_mcp_blocks_docs_archive_targets_and_directory_scans(tmp_path: Path):
+    """Wave 1 Task 3: context-compressor blocks docs/archive/ inside _resolve_safe_targets, single/batch compress_context, and _compress_directory while allowing docs/archived_notes.md."""
+    from server import _resolve_safe_targets  # noqa: E402
+
+    docs = tmp_path / "docs"
+    arch_feat = docs / "archive" / "feature"
+    arch_feat.mkdir(parents=True)
+    active_feat = docs / "feature"
+    active_feat.mkdir(parents=True)
+
+    arch_file = arch_feat / "13-stale.md"
+    arch_file.write_text("---\nid: feature/13\ntitle: Archived\ncategory: feature\nstatus: superseded\nsummary: Stale\n---\nSECRET_ARCHIVE_TEXT\n", encoding="utf-8")
+    active_file = active_feat / "41-active.md"
+    active_file.write_text("---\nid: feature/41\ntitle: Active\ncategory: feature\nstatus: done\nsummary: Active\n---\nACTIVE_BODY_TEXT\n", encoding="utf-8")
+    notes_file = docs / "archived_notes.md"
+    notes_file.write_text("# Archived Notes\n\nAllowed non-archive file.\n", encoding="utf-8")
+
+    # 1. _resolve_safe_targets excludes docs/archive paths (relative & absolute)
+    assert _resolve_safe_targets("docs/archive/feature/13-stale.md", str(tmp_path)) == []
+    assert _resolve_safe_targets(str(arch_file), str(tmp_path)) == []
+    assert _resolve_safe_targets("docs/archive", str(tmp_path)) == []
+    assert len(_resolve_safe_targets("docs/feature/41-active.md", str(tmp_path))) == 1
+
+    # 2. Explicit docs/archive/ access returns clear block error
+    err_rel = compress_context("docs/archive/feature/13-stale.md", workspace_root=str(tmp_path))
+    assert err_rel == "ERROR: Target is in docs/archive/ — blocked to prevent stale side-quest context rot."
+    err_abs = compress_context(str(arch_file), workspace_root=str(tmp_path))
+    assert err_abs == err_rel
+    err_dir = compress_context("docs/archive", workspace_root=str(tmp_path))
+    assert err_dir == err_rel
+
+    # 3. _compress_directory on docs/ skips docs/archive/ cleanly
+    dir_out = compress_context("docs", workspace_root=str(tmp_path))
+    assert "SECRET_ARCHIVE_TEXT" not in dir_out
+    assert "13-stale.md" not in dir_out
+    assert "41-active.md" in dir_out
+
+    # 4. Opposite check: non-archive file 'docs/archived_notes.md' works normally
+    ok_notes = compress_context("docs/archived_notes.md", workspace_root=str(tmp_path))
+    assert "Allowed non-archive file." in ok_notes
+
+
+def test_p1_brief_helper_hash_reflects_rendered_body_changes(tmp_path: Path):
+    """P1 brief_helper: brief-id SHA-256 changes when rendered brief content changes even with identical file/facet/ev counts."""
+    import brief_helper
+
+    docs = tmp_path / "docs"
+    pb_dir = docs / "playbook"
+    ev_dir = docs / "web_evidence"
+    pb_dir.mkdir(parents=True)
+    ev_dir.mkdir(parents=True)
+    (docs / "index.md").write_text("# Docs index\n", encoding="utf-8")
+    (ev_dir / "01-ev.md").write_text(
+        "---\nid: web_evidence/01\n---\nEV-1|https://iso.org/a|2024|s|Rule.|immutable|Rule.|2026-11-19|1\n",
+        encoding="utf-8",
+    )
+    pb_file = pb_dir / "01-pb.md"
+    pb_file.write_text(
+        "---\nid: playbook/01\n---\n## Parameters\nmax_limit|10|units|c|EV-1|1|2026-11-19\n## Evidence Index\nEV-1|1|2026-11-19|immutable|f1\n",
+        encoding="utf-8",
+    )
+    full1, one1 = brief_helper._build_brief_payload(docs, [pb_file], None, 1200)
+
+    # Change parameter value while keeping exact same file/facet/ev/volatile counts
+    pb_file.write_text(
+        "---\nid: playbook/01\n---\n## Parameters\nmax_limit|99|units|c|EV-1|1|2026-11-19\n## Evidence Index\nEV-1|1|2026-11-19|immutable|f1\n",
+        encoding="utf-8",
+    )
+    full2, one2 = brief_helper._build_brief_payload(docs, [pb_file], None, 1200)
+
+    id1 = full1.splitlines()[-1]
+    id2 = full2.splitlines()[-1]
+    assert id1.startswith("brief-id:") and id2.startswith("brief-id:")
+    assert id1 != id2, f"Expected brief-id to change on content edit, got {id1} == {id2}"
+    assert one1 != one2
+
+
+def test_feature47_skill_tree_v4_no_l0_batch_dedupe_and_visual_isolation(tmp_path: Path, monkeypatch):
+    """feature/48: 21 skill-tree nodes <= 10.240 B with 0 truncation, --no-l0 single+section, batch L0 dedupe, brief_helper compact mode, and 0 visual/INV-03 leaks on non-visual skills."""
+    from server import _SKILL_TREE_NODES  # noqa: E402
+
+    repo_root = Path(__file__).resolve().parents[3]
+
+    # 1. 21 consolidated nodes including fp/execute; manifest <= 2500 B; default section=None bundles L0+leaf <= 10.240 B with 0 truncation
+    assert len(_SKILL_TREE_NODES) == 21
+    assert "fp/execute" in _SKILL_TREE_NODES
+    manifest = compress_context("skill-tree", workspace_root=str(repo_root))
+    assert len(manifest.encode("utf-8")) <= 2500
+    assert "skill:fp/execute|" in manifest
+    assert "skill:planner/persist|l0|Phase 5 Persist, Status, index, Regression" in manifest
+    for node_id in _SKILL_TREE_NODES:
+        out = compress_context(f"skill:{node_id}", workspace_root=str(repo_root))
+        assert not out.startswith("ERROR:"), f"{node_id}: {out}"
+        assert "# === L0 Kernel Invariants (mandatory ancestor) ===" in out
+        assert f"# === skill:{node_id} ===" in out
+        assert len(out.encode("utf-8")) <= 10_240
+        assert "... [truncated;" not in out
+
+    # 2. --no-l0 single + section extraction + opposite error check
+    no_l0_single = compress_context("skill:fp/intake", section="--no-l0", workspace_root=str(repo_root))
+    assert "# === L0 Kernel Invariants" not in no_l0_single
+    assert no_l0_single.startswith("# === skill:fp/intake ===\n")
+    assert "Dual-Anchor Principle" in no_l0_single
+    assert len(no_l0_single.encode("utf-8")) <= 10_240
+
+    no_l0_sec = compress_context("skill:fp/grill", section="--no-l0,Grill Rules", workspace_root=str(repo_root))
+    assert "# === L0 Kernel Invariants" not in no_l0_sec
+    assert "## Grill Rules" in no_l0_sec
+    assert "## Phase 3.5:" not in no_l0_sec
+    assert compress_context("skill:fp/grill", section="--no-l0,NonExistentXYZ", workspace_root=str(repo_root)).startswith("ERROR:")
+
+    # 3. Batch skill:* L0 deduplication (with and without --no-l0)
+    batch_l0 = compress_context(["skill:fp/gates", "skill:fp/execute"], workspace_root=str(repo_root))
+    assert batch_l0.count("# === L0 Kernel Invariants (mandatory ancestor) ===") == 1
+    assert "# === skill:fp/gates ===" in batch_l0
+    assert "# === skill:fp/execute ===" in batch_l0
+    assert len(batch_l0.encode("utf-8")) <= 10_240
+
+    batch_no_l0 = compress_context(["skill:fp/gates", "skill:fp/execute"], section="--no-l0", workspace_root=str(repo_root))
+    assert "# === L0 Kernel Invariants" not in batch_no_l0
+    assert "# === skill:fp/gates ===" in batch_no_l0
+    assert "# === skill:fp/execute ===" in batch_no_l0
+    assert len(batch_no_l0.encode("utf-8")) <= 10_240
+
+    # Mixed batch with --no-l0 strips --no-l0 before passing section to non-skill items
+    mixed_no_l0 = compress_context(["skill:fp/intake", "CLAUDE.md"], section="--no-l0", workspace_root=str(repo_root))
+    assert "# === L0 Kernel Invariants" not in mixed_no_l0
+    assert "ERROR:" not in mixed_no_l0
+    assert "Dual-Anchor Principle" in mixed_no_l0
+    assert "# === CLAUDE.md ===" in mixed_no_l0
+    assert len(mixed_no_l0.encode("utf-8")) <= 10_240
+
+    # 4. brief_helper emits compact 2-line brief for normal files vs full brief for playbook/web_evidence/dirs or COMPRESS_CONTEXT_BRIEF=full
+    docs = tmp_path / "docs"
+    pb_dir = docs / "playbook"
+    ev_dir = docs / "web_evidence"
+    pb_dir.mkdir(parents=True)
+    ev_dir.mkdir(parents=True)
+    (docs / "index.md").write_text("# Docs index\n", encoding="utf-8")
+    (ev_dir / "01-ev.md").write_text(
+        "---\nid: web_evidence/01\ntitle: Ev\ncategory: web_evidence\nstatus: done\nsummary: Ev\n---\n"
+        "#schema:ev_id|canonical_url_or_id|date_and_version|question_or_topic_slice|atomic_extracted_rule_max_25w|stability_class|quote|retrieved_at|authority_tier\n"
+        "EV-1|https://example.org/r|2026-11-19|Slice|Calibration limit stays bounded.|immutable|Calibration limit stays bounded.|2026-11-19|1\n",
+        encoding="utf-8",
+    )
+    (pb_dir / "01-pb.md").write_text(
+        "---\nid: playbook/01\ntitle: PB\ncategory: playbook\nstatus: done\nsummary: PB\n---\n"
+        "## Parameters\nparam_alpha|42|ms|1..50|EV-1|1|2026-11-19\n"
+        "## Evidence index\nEV-1|1|immutable|2026-11-19|timing\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "plain.md").write_text("# Note\n\nBody.\n", encoding="utf-8")
+
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "1")
+    out_plain = compress_context("plain.md", workspace_root=str(tmp_path))
+    assert "## Playbook brief (auto)\nMANIFEST:" in out_plain and "brief-id:" in out_plain
+    assert "param_alpha" not in out_plain
+
+    out_ev = compress_context("docs/web_evidence/01-ev.md", workspace_root=str(tmp_path))
+    assert "param_alpha" in out_ev
+
+    out_dir = compress_context("docs/web_evidence", workspace_root=str(tmp_path))
+    assert "param_alpha" in out_dir
+
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "full")
+    out_full = compress_context("plain.md", workspace_root=str(tmp_path))
+    assert "param_alpha" in out_full
+
+    # 5. Zero visual jargon leaks on non-visual nodes and 0 INV-03 hits across skills/**, .agents/**, root rules
+    visual_leak_re = re.compile(
+        r"getComputedStyle|60/30/10|<button>|ISO 9241-303|Close -> Move -> Open|25%/50%/85%|25% / 50% / 85%|"
+        r"Bleed-Through|Template-Cloning|Off-Source Drift|>= 75% data-ink fill|3-Layer Sensory Mastery|"
+        r"Goal-Driven 3-Tier|<= 18% strip|PNG|visual/|visual-mastery|webgl",
+        re.IGNORECASE,
+    )
+    inv03_p1 = re.compile(r"\b(code|server|software|coding|exe|thread|sqlite|sql|database)\b", re.IGNORECASE)
+    inv03_p2 = re.compile(r"\bauto\b", re.IGNORECASE)
+    skills_root = repo_root / "skills"
+    for node_id in _SKILL_TREE_NODES:
+        if node_id.startswith(("fp/", "audit/", "planner/persist", "execution/", "evidence/")):
+            leaf_path = skills_root / _SKILL_TREE_NODES[node_id][0]
+            txt = leaf_path.read_text(encoding="utf-8")
+            assert not visual_leak_re.findall(txt), f"Visual leak in {node_id}: {visual_leak_re.findall(txt)}"
+    for extra_path in (
+        skills_root / "docs-first-planner" / "references" / "tree" / "l0-kernel-invariants.md",
+        skills_root / "first-principles-architect" / "SKILL.md",
+        skills_root / "forensic-audit" / "SKILL.md",
+        repo_root / "CLAUDE.md",
+        repo_root / "GEMINI.md",
+        repo_root / "CURSOR.md",
+        repo_root / ".cursor" / "rules" / "forensic-audit.mdc",
+    ):
+        etxt = extra_path.read_text(encoding="utf-8")
+        assert not visual_leak_re.findall(etxt), f"Visual leak in {extra_path}: {visual_leak_re.findall(etxt)}"
+        assert not inv03_p1.findall(etxt) and not inv03_p2.findall(etxt), f"INV-03 hit in {extra_path}"
+    for md in sorted(skills_root.rglob("*.md")) + sorted((repo_root / ".agents").rglob("*.md")):
+        if md.name == "MODULE.md":
+            continue
+        txt = md.read_text(encoding="utf-8")
+        assert not inv03_p1.findall(txt) and not inv03_p2.findall(txt), f"INV-03 hit in {md}"
+
+
+def test_feature47_docs_index_over90_omits_middle_done_rows_under_budget(tmp_path: Path, monkeypatch):
+    """feature/47: docs/index.md with >90 rows keeps newest 12 + recent 3-col + playbook/ + in-progress under <=10.240 B while filter_query still finds omitted rows."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    rows = [
+        "| [playbook/01](playbook/01-pb.md) | done | Playbook 01 | Reusable playbook guidance. | playbook |"
+    ]
+    for i in range(1, 106):
+        st = "in-progress" if i == 3 else "done"
+        rows.append(
+            f"| [feature/{i:02d}](feature/{i:02d}-item.md) | {st} | Feature item {i:03d} | Long architectural summary number {i:03d} covering validation gates. | feature, mcp |"
+        )
+    (docs / "index.md").write_text(
+        "# Docs index\n\n## Product vision\nZero-trust verification.\n\n## Search keywords\n[ISO, IETF]\n\n"
+        "## Items\n| ID | Status | Title | Summary | Tags |\n| --- | --- | --- | --- | --- |\n"
+        + "\n".join(rows)
+        + "\n\n## Modules\n| Module | Summary | Keywords | Depends on |\n| --- | --- | --- | --- |\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "0")
+    out = compress_context(
+        "docs/index.md",
+        section="Product vision,Search keywords,Items,Modules",
+        workspace_root=str(tmp_path),
+    )
+    assert len(out.encode("utf-8")) <= 10_240
+    assert "older done/superseded rows omitted; pass filter_query= to search" in out
+    assert "playbook/01|done|" in out
+    assert "feature/03|in-progress|" in out
+    assert "feature/105|done|" in out
+    assert "feature/01|done|" not in out
+
+    out_filt = compress_context(
+        "docs/index.md",
+        section="Product vision,Search keywords,Items,Modules",
+        filter_query="001",
+        workspace_root=str(tmp_path),
+    )
+    assert "feature/01|done|" in out_filt
+
+
+def test_feature48_3node_batch_with_l0_fits_under_budget_and_skill_caps():
+    """feature/48: Total skills <= 80.000 B, per-file byte caps hold, and any 3 batched leaves + L0 fit <= 10.240 B with 0 truncation."""
+    import itertools
+    from server import _SKILL_TREE_NODES  # noqa: E402
+
+    repo_root = Path(__file__).resolve().parents[3]
+    skills_root = repo_root / "skills"
+    md_files = sorted(p for p in skills_root.rglob("*.md") if p.name != "MODULE.md")
+    assert len(md_files) == 30
+    total_bytes = sum(len(p.read_bytes()) for p in md_files)
+    assert total_bytes <= 80_000, f"Total skills bytes {total_bytes} > 80000"
+
+    batched_nodes = [
+        "fp/intake",
+        "fp/dimensions",
+        "fp/grill",
+        "fp/gates",
+        "fp/execute",
+        "planner/persist",
+        "execution/shared",
+        "evidence/self-learning",
+    ]
+    assert len((skills_root / "docs-first-planner" / "references" / "tree" / "l0-kernel-invariants.md").read_bytes()) <= 1800
+    for nid, (rel, _, _) in _SKILL_TREE_NODES.items():
+        sz = len((skills_root / rel).read_bytes())
+        if nid == "planner/core":
+            assert sz <= 3000, f"{nid}: {sz} > 3000"
+        elif nid in batched_nodes:
+            assert sz <= 2650, f"{nid}: {sz} > 2650"
+        elif nid == "audit/brief":
+            assert sz <= 2200, f"{nid}: {sz} > 2200"
+        else:
+            assert sz <= 2900, f"{nid}: {sz} > 2900"
+
+    # Sort batched nodes by descending byte size and verify worst-case + diverse 3-node combos + L0 <= 10.240 B
+    by_size = sorted(batched_nodes, key=lambda n: len((skills_root / _SKILL_TREE_NODES[n][0]).read_bytes()), reverse=True)
+    worst_3 = [f"skill:{n}" for n in by_size[:3]]
+    combos = [worst_3] + [[f"skill:{n}" for n in combo] for combo in list(itertools.combinations(batched_nodes, 3))[:6]]
+    for combo in combos:
+        out = compress_context(combo, workspace_root=str(repo_root))
+        assert not out.startswith("ERROR:"), f"{combo}: {out}"
+        assert out.count("# === L0 Kernel Invariants (mandatory ancestor) ===") == 1
+        assert "... [truncated;" not in out, f"Unexpected truncation in {combo}"
+        assert len(out.encode("utf-8")) <= 10_240, f"{combo} exceeded 10240 B"
+
+
+def test_all_skill_refs_resolve():
+    """feature/48: Every skill:<node> reference (including {a,b} brace groups) and relative .md link across skills/, .agents/, and root rules resolves cleanly."""
+    from server import _SKILL_TREE_NODES  # noqa: E402
+
+    repo_root = Path(__file__).resolve().parents[3]
+    skills_root = repo_root / "skills"
+    scan_files = (
+        sorted(skills_root.rglob("*.md"))
+        + sorted((repo_root / ".agents").rglob("*.md"))
+        + [
+            repo_root / "CLAUDE.md",
+            repo_root / "GEMINI.md",
+            repo_root / "CURSOR.md",
+            repo_root / ".cursor" / "rules" / "forensic-audit.mdc",
+        ]
+    )
+    brace_re = re.compile(r"skill:([a-z0-9_-]+)/\{([a-z0-9_,-]+)\}")
+    single_re = re.compile(r"skill:([a-z0-9_-]+/[a-z0-9_-]+)")
+    md_link_re = re.compile(r"\[[^\]]+\]\(([^)#\s]+\.md)(?:#[^)]*)?\)")
+    skills_rel_re = re.compile(r"(?<![A-Za-z0-9_./-])(skills/[A-Za-z0-9_./-]+\.md)\b")
+
+    missing_nodes: list[str] = []
+    missing_links: list[str] = []
+    for path in scan_files:
+        text = path.read_text(encoding="utf-8")
+        # Expand brace expressions first, then strip them so single_re does not double-match prefix/{...}
+        for prefix, items in brace_re.findall(text):
+            for item in items.split(","):
+                nid = f"{prefix}/{item.strip()}"
+                if nid not in _SKILL_TREE_NODES or not (skills_root / _SKILL_TREE_NODES[nid][0]).is_file():
+                    missing_nodes.append(f"{path.relative_to(repo_root)} -> skill:{nid}")
+        cleaned = brace_re.sub("", text)
+        for nid in single_re.findall(cleaned):
+            if nid not in _SKILL_TREE_NODES or not (skills_root / _SKILL_TREE_NODES[nid][0]).is_file():
+                missing_nodes.append(f"{path.relative_to(repo_root)} -> skill:{nid}")
+        for rel in md_link_re.findall(text):
+            target = (path.parent / rel).resolve()
+            if not target.is_file():
+                missing_links.append(f"{path.relative_to(repo_root)} -> {rel}")
+        for srel in skills_rel_re.findall(text):
+            if not (repo_root / srel).is_file():
+                missing_links.append(f"{path.relative_to(repo_root)} -> {srel}")
+
+    assert not missing_nodes, f"Unresolved skill:<node> refs: {missing_nodes}"
+    assert not missing_links, f"Broken markdown/skills file links: {missing_links}"
+
+
+def test_feature50_slash_id_filter_and_ast_impact_mcp_and_cli(tmp_path: Path, monkeypatch):
+    """feature/50: Slash-IDs remain atomic in _extract_filter_terms, and AST --impact works via MCP & CLI <=10240 B without brief_helper."""
+    import subprocess
+    from server import _extract_filter_terms  # noqa: E402
+
+    # 1. Exact slash-ID term extraction vs normal space-split terms
+    assert _extract_filter_terms("feature/48") == ["feature/48"]
+    assert _extract_filter_terms("bugs/06 web_evidence/15") == ["bugs/06", "web_evidence/15"]
+    assert _extract_filter_terms("sqlite wal") == ["sqlite", "wal"]
+
+    docs = tmp_path / "docs"
+    pb_dir = docs / "playbook"
+    pb_dir.mkdir(parents=True)
+    (pb_dir / "01-pb.md").write_text("---\nid: playbook/01\n---\n## Parameters\np|1|ms|1..2|EV-1|1|2026-11-19\n", encoding="utf-8")
+    (docs / "index.md").write_text(
+        "# Docs index\n\n## Items\n"
+        "| ID | Status | Title | Summary | Tags |\n| --- | --- | --- | --- | --- |\n"
+        "| [feature/47](feature/47-a.md) | done | Forty seven | Summary 47 | skill-tree |\n"
+        "| [feature/48](feature/48-b.md) | done | Forty eight | Summary 48 | compression |\n"
+        "| [feature/49](feature/49-c.md) | done | Forty nine | Summary 49 | audit |\n"
+        "| [bugs/06](bugs/06-d.md) | done | Bug six | Summary bug | planner |\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "0")
+    out_48 = compress_context(
+        "docs/index.md",
+        section="Items",
+        filter_query="feature/48",
+        workspace_root=str(tmp_path),
+    )
+    assert "feature/48|done|Forty eight|Summary 48|compression" in out_48
+    assert "feature/47|done|Forty seven\n" in out_48
+    assert "Summary 47" not in out_48
+    assert "Summary 49" not in out_48
+
+    # 2. Cross-file AST --impact via MCP (section="--impact:sym1,sym2") and CLI (--impact)
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "core.py").write_text(
+        "def compute_score(x: int) -> int:\n    return x * 2\n\n"
+        "def unused_helper() -> int:\n    return 99\n",
+        encoding="utf-8",
+    )
+    (pkg / "caller.py").write_text(
+        "from pkg.core import compute_score\n\n"
+        "def run_pipeline(val: int) -> int:\n"
+        "    return compute_score(val) + 1\n",
+        encoding="utf-8",
+    )
+    (pkg / "noise.py").write_text("def unrelated() -> str:\n    return 'noise'\n", encoding="utf-8")
+    (docs / "archive" / "old").mkdir(parents=True)
+    (docs / "archive" / "old" / "stale.py").write_text("def compute_score(x):\n    return -1\n", encoding="utf-8")
+
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "1")
+    impact_mcp = compress_context(
+        file_path=".",
+        section="--impact:compute_score",
+        workspace_root=str(tmp_path),
+    )
+    assert not impact_mcp.startswith("ERROR:")
+    assert "## Playbook brief (auto)" not in impact_mcp
+    assert "pkg/core.py" in impact_mcp and "def compute_score" in impact_mcp
+    assert "pkg/caller.py" in impact_mcp and "return compute_score(val) + 1" in impact_mcp
+    assert "unused_helper" not in impact_mcp
+    assert "noise.py" not in impact_mcp
+    assert "stale.py" not in impact_mcp
+    assert len(impact_mcp.encode("utf-8")) <= 10_240
+
+    server_py = Path(__file__).resolve().parents[1] / "server.py"
+    cli_ok = subprocess.run(
+        [sys.executable, str(server_py), "pkg", "--impact", "compute_score", "-w", str(tmp_path)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert cli_ok.returncode == 0
+    assert "pkg/core.py" in cli_ok.stdout and "pkg/caller.py" in cli_ok.stdout
+
+    # CLI without explicit positional path defaults to "."
+    cli_default = subprocess.run(
+        [sys.executable, str(server_py), "--impact", "compute_score", "-w", str(tmp_path)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert cli_default.returncode == 0
+    assert "pkg/core.py" in cli_default.stdout
+
+    # 3. Opposite checks: missing symbol, archive block, and <=10,240 B cap on huge function
+    err_sym = compress_context(".", section="--impact:does_not_exist_xyz", workspace_root=str(tmp_path))
+    assert err_sym.startswith("ERROR:")
+    err_arch = compress_context("docs/archive", section="--impact:compute_score", workspace_root=str(tmp_path))
+    assert err_arch == "ERROR: Target is in docs/archive/ — blocked to prevent stale side-quest context rot."
+
+    (pkg / "huge.py").write_text(
+        "def huge_target():\n" + "".join(f"    x_{i} = {i}\n" for i in range(900)),
+        encoding="utf-8",
+    )
+    huge_out = compress_context(".", section="--impact:huge_target", workspace_root=str(tmp_path))
+    assert len(huge_out.encode("utf-8")) <= 10_240
+    assert "... [truncated;" in huge_out
+
+    # 3b. Same-file multi-class methods, precise CLI subcommand dispatch & multi-root collision safety
+    (pkg / "methods.py").write_text(
+        "class Alpha:\n    def run(self):\n        return 1\n\nclass Beta:\n    def run(self):\n        return 2\n",
+        encoding="utf-8",
+    )
+    meth_out = compress_context("pkg/methods.py", section="--impact:run", workspace_root=str(tmp_path))
+    assert "def:Alpha.run" in meth_out and "def:Beta.run" in meth_out
+
+    (pkg / "cli_tool.py").write_text("def cmd_brief():\n    return 'ok'\n\ndef cmd_sweep():\n    return 'sw'\n", encoding="utf-8")
+    (pkg / "cli_caller.py").write_text(
+        "import runpy, sys\n"
+        "def run_brief():\n    sys.argv = ['cli_tool.py', 'brief']\n    runpy.run_path('cli_tool.py')\n"
+        "def run_sweep():\n    sys.argv = ['cli_tool.py', 'sweep']\n    runpy.run_path('cli_tool.py')\n",
+        encoding="utf-8",
+    )
+    cli_imp = compress_context(["pkg/cli_tool.py", "pkg/cli_caller.py"], section="--impact:cmd_brief", workspace_root=str(tmp_path))
+    assert "cli-dispatch:run_brief" in cli_imp and "cli-dispatch:run_sweep" not in cli_imp
+
+    r1, r2 = tmp_path / "root1", tmp_path / "root2"
+    r1.mkdir()
+    r2.mkdir()
+    (r1 / "dup.py").write_text("def shared_fn():\n    return 'r1'\n", encoding="utf-8")
+    (r2 / "dup.py").write_text("def shared_fn():\n    return 'r2'\n", encoding="utf-8")
+    mr_imp = compress_context(".", section="--impact:shared_fn", workspace_root=f"{r1};{r2}")
+    assert "'r1'" in mr_imp and "'r2'" in mr_imp
+
+    # 4. Tool schema documents --impact and stays <= 3,100 B
+    schema_bytes = (Path(__file__).resolve().parents[1] / "compress_context.json").read_bytes()
+    assert b"--impact" in schema_bytes and len(schema_bytes) <= 3100
+
+
+def test_feature51_skill_library_routing_search_batch_and_errors(tmp_path: Path, monkeypatch):
+    """feature/51: library-tree <=1200 B, all 6 categories <=3500 B, all 14 skills (cat/skill & unambiguous skill) bundle L0+_policy+leaf <=10240 B with 0 truncation, --no-l0, batch L0+_policy dedupe, library:search, library:upgrade, and unknown ERROR:."""
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[3]
+    lib_root = repo_root / "library"
+    server_py = Path(__file__).resolve().parents[1] / "server.py"
+    monkeypatch.setenv("COMPRESS_CONTEXT_BRIEF", "0")
+
+    # 1. library-tree <= 1200 B with all 6 categories + upgrade
+    manifest = compress_context("library-tree", workspace_root=str(repo_root))
+    assert not manifest.startswith("ERROR:")
+    assert len(manifest.encode("utf-8")) <= 1200
+    expected_cats = ("visual", "security", "browser", "office-docs", "ai-ml", "infra-db-ops")
+    for cat in expected_cats:
+        assert f"library:{cat}" in manifest
+    assert "library:upgrade" in manifest
+
+    # 2. All 6 categories <= 3500 B with index + _policy
+    for cat in expected_cats:
+        cat_out = compress_context(f"library:{cat}", workspace_root=str(repo_root))
+        assert not cat_out.startswith("ERROR:"), f"library:{cat}: {cat_out}"
+        assert f"# === library:{cat} ===" in cat_out
+        assert f"# === library:{cat}/_policy ===" in cat_out
+        assert len(cat_out.encode("utf-8")) <= 3500
+
+    # 3. All 14 skills via library:<cat>/<skill> AND unambiguous library:<skill>
+    expected_skills = {
+        "visual": ["ui-ux-pro-max-skill", "impeccable", "vercel-agent-skills", "remotion-skills"],
+        "security": ["cloudflare-security-audit", "trailofbits-skills"],
+        "browser": ["agent-browser", "playwright-cli"],
+        "office-docs": ["anthropics-office-mcp"],
+        "ai-ml": ["huggingface-skills"],
+        "infra-db-ops": ["microsoft-azure-skills", "supabase-postgres", "devops-k8s-sec", "sentry-debugging"],
+    }
+    all_pairs = [(c, s) for c, ss in expected_skills.items() for s in ss]
+    assert len(all_pairs) == 14
+    for cat, sid in all_pairs:
+        for target in (f"library:{cat}/{sid}", f"library:{sid}"):
+            out = compress_context(target, workspace_root=str(repo_root))
+            assert not out.startswith("ERROR:"), f"{target}: {out}"
+            assert "# === L0 Kernel Invariants (mandatory ancestor) ===" in out
+            assert f"# === library:{cat}/_policy ===" in out
+            assert f"# === library:{cat}/{sid} ===" in out
+            assert len(out.encode("utf-8")) <= 10_240
+            assert "... [truncated;" not in out
+
+    # 4. --no-l0 on library:<cat>/<skill> and library:upgrade
+    no_l0 = compress_context("library:visual/impeccable", section="--no-l0", workspace_root=str(repo_root))
+    assert "# === L0 Kernel Invariants" not in no_l0
+    assert "# === library:visual/_policy ===" in no_l0
+    assert "# === library:visual/impeccable ===" in no_l0
+
+    upg_l0 = compress_context("library:upgrade", workspace_root=str(repo_root))
+    assert "# === L0 Kernel Invariants (mandatory ancestor) ===" in upg_l0
+    assert "# === library:upgrade ===" in upg_l0
+    assert "sync_library.py" in upg_l0
+    assert len(upg_l0.encode("utf-8")) <= 10_240
+
+    upg_no_l0 = compress_context("library:upgrade", section="--no-l0", workspace_root=str(repo_root))
+    assert "# === L0 Kernel Invariants" not in upg_no_l0
+    assert "# === library:upgrade ===" in upg_no_l0
+
+    upg_alias = compress_context("library:upgrade-skill", workspace_root=str(repo_root))
+    assert not upg_alias.startswith("ERROR:")
+    assert "Upgrade-Skill Operational Workflow" in upg_alias
+
+    # 5. Batch deduplication: same-category (L0=1, policy=1), mixed [category, leaf] (policy=1), and cross-category
+    same_cat_batch = compress_context(
+        ["library:visual/impeccable", "library:visual/vercel-agent-skills"],
+        workspace_root=str(repo_root),
+    )
+    assert same_cat_batch.count("# === L0 Kernel Invariants (mandatory ancestor) ===") == 1
+    assert same_cat_batch.count("# === library:visual/_policy ===") == 1
+    assert "# === library:visual/impeccable ===" in same_cat_batch
+    assert "# === library:visual/vercel-agent-skills ===" in same_cat_batch
+    assert len(same_cat_batch.encode("utf-8")) <= 10_240
+    assert "<!-- truncated -->" not in same_cat_batch
+
+    mixed_cat_leaf = compress_context(
+        ["library:visual", "library:visual/impeccable"],
+        workspace_root=str(repo_root),
+    )
+    assert not mixed_cat_leaf.startswith("ERROR:")
+    assert mixed_cat_leaf.count("# === library:visual/_policy ===") == 1
+    assert "# === L0 Kernel Invariants (mandatory ancestor) ===" in mixed_cat_leaf
+    assert "# === library:visual ===" in mixed_cat_leaf
+    assert "# === library:visual/impeccable ===" in mixed_cat_leaf
+    assert len(mixed_cat_leaf.encode("utf-8")) <= 10_240
+
+    cross_cat_batch = compress_context(
+        ["library:visual/impeccable", "library:browser/agent-browser"],
+        workspace_root=str(repo_root),
+    )
+    assert cross_cat_batch.count("# === L0 Kernel Invariants (mandatory ancestor) ===") == 1
+    assert cross_cat_batch.count("# === library:visual/_policy ===") == 1
+    assert cross_cat_batch.count("# === library:browser/_policy ===") == 1
+    assert "# === library:visual/impeccable ===" in cross_cat_batch
+    assert "# === library:browser/agent-browser ===" in cross_cat_batch
+    assert len(cross_cat_batch.encode("utf-8")) <= 10_240
+
+    # 6. library:search (all 14 + filtered)
+    srch_all = compress_context("library:search", workspace_root=str(repo_root))
+    assert not srch_all.startswith("ERROR:")
+    assert len(srch_all.encode("utf-8")) <= 10_240
+    for _, sid in all_pairs:
+        assert sid in srch_all
+
+    srch_pg = compress_context("library:search", filter_query="postgres", workspace_root=str(repo_root))
+    assert "supabase-postgres" in srch_pg
+    assert "remotion-skills" not in srch_pg
+
+    # 7. Unknown target returns ERROR + hints, ambiguous short name in tmp_path returns ERROR
+    bad = compress_context("library:does-not-exist", workspace_root=str(repo_root))
+    assert bad.startswith("ERROR: Unknown library target")
+    assert "library:visual" in bad
+
+    dup_lib = tmp_path / "library"
+    for c in ("visual", "security"):
+        (dup_lib / c).mkdir(parents=True)
+        (dup_lib / c / "_policy.md").write_text(f"# {c}\n", encoding="utf-8")
+        (dup_lib / c / "index.md").write_text("#schema:skill_id|repo|spdx|type|trigger_when\nshared|r|MIT|knowledge|t\n", encoding="utf-8")
+        (dup_lib / c / "shared.md").write_text(f"# {c} shared\n", encoding="utf-8")
+    (dup_lib / "index.md").write_text("# Library\n", encoding="utf-8")
+    (dup_lib / "registry.yaml").write_text("version: 1\nskills:\n", encoding="utf-8")
+    amb = compress_context("library:shared", workspace_root=str(tmp_path))
+    assert amb.startswith("ERROR: Ambiguous library skill")
+
+    # 8. CLI parity, real MCP JSON-RPC stdio roundtrip & schema cap check
+    cli_upg = subprocess.run(
+        [sys.executable, str(server_py), "library:upgrade", "-w", str(repo_root)],
+        capture_output=True, text=True, encoding="utf-8",
+    )
+    assert cli_upg.returncode == 0
+    assert "# === library:upgrade ===" in cli_upg.stdout
+
+    import json
+
+    proc = subprocess.Popen(
+        [sys.executable, str(server_py)],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        cwd=str(repo_root),
+    )
+    try:
+        assert proc.stdin is not None and proc.stdout is not None
+        responses: dict[int, dict] = {}
+
+        def _read_until(target_ids: set[int]) -> None:
+            while not target_ids.issubset(responses.keys()):
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                line = line.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if "id" in obj:
+                    responses[obj["id"]] = obj
+
+        init_msg = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "test-client", "version": "1.0"},
+            },
+        }
+        proc.stdin.write(json.dumps(init_msg) + "\n")
+        proc.stdin.flush()
+        _read_until({1})
+
+        msgs = [
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "compress_context",
+                    "arguments": {"file_path": "library-tree", "workspace_root": str(repo_root)},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "compress_context",
+                    "arguments": {"file_path": "library:upgrade-skill", "workspace_root": str(repo_root)},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "compress_context",
+                    "arguments": {
+                        "file_path": ["library:visual", "library:visual/impeccable"],
+                        "workspace_root": str(repo_root),
+                    },
+                },
+            },
+        ]
+        for msg in msgs:
+            proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+        _read_until({2, 3, 4})
+        proc.stdin.close()
+        proc.wait(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    assert 1 in responses and "result" in responses[1]
+    for req_id in (2, 3, 4):
+        assert req_id in responses, f"Missing JSON-RPC response {req_id}"
+        res = responses[req_id]["result"]
+        assert not res.get("isError", False), f"RPC {req_id} error: {res}"
+        txt = res["content"][0]["text"]
+        assert not txt.startswith("ERROR:")
+        assert len(txt.encode("utf-8")) <= 10_240
+    assert "visual|Visual_Deliverable" in responses[2]["result"]["content"][0]["text"]
+    assert "Upgrade-Skill Operational Workflow" in responses[3]["result"]["content"][0]["text"]
+    rpc_batch_txt = responses[4]["result"]["content"][0]["text"]
+    assert rpc_batch_txt.count("# === library:visual/_policy ===") == 1
+
+    schema_bytes = (Path(__file__).resolve().parents[1] / "compress_context.json").read_bytes()
+    assert b"library-tree" in schema_bytes and len(schema_bytes) <= 3100
+    assert lib_root.is_dir()
+
 

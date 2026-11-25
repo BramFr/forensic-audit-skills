@@ -1,79 +1,56 @@
-# Scaffold template
+# Scaffold Template
 
-Use this when a plan creates or reshapes modules (folders, packages, crates, components). It turns the plan into a blueprint an agent can build from in one pass, because agents are weak at stepwise refactoring of a messy codebase but strong at generating a complete module from a clear contract. Skip it for small changes inside one existing module.
+Use when creating or reshaping modules; skip for small edits inside one module. Includes a plan **Scaffold section** (linked to `./docs/structure/NN-slug.md` `L0..L6` & `./docs/reference/NN-slug.md` `Ref-ID`) and post-approval `MODULE.md` contracts. Work out options, recommend one, and ask in plain language during Grill using `Ref-ID` sources.
 
-The scaffold has two parts: a **Scaffold section** inside the plan (reviewed and approved with the plan) and, after approval, one **`MODULE.md`** per module folder (the standing contract that later agents read).
-
-## Questions to the user
-
-The scaffold is architect work, and the user is usually not an architect. Do not hand them the blank form. Work the options out yourself, recommend one, and ask in plain language as described in the grill phase of `SKILL.md` (situation, options with practical consequences, recommendation, "or you decide"). Fill the technical choices table below from their answers about needs, not from architect vocabulary.
-
-## 1. Scaffold section in the plan
+## 1. Scaffold Section in the Plan
 
 ```markdown
 ## Scaffold
-Technical choices (fixed here so the agent does not pick them at random; reuse what the project already uses):
-| Choice | Decision | Why (in the user's situation) |
+| Choice | Decision | Why (`L0..L6` Node & `Ref-ID`) |
 | --- | --- | --- |
-| Database | e.g. SQLite | one user, simple backups |
-| Framework / language | ... | ... |
-| Hosting / deployment | ... | ... |
+| Storage / state | <option> | <rationale + L0..L6 + Ref-ID> |
+| Stack / runtime | <option> | <rationale + L0..L6 + Ref-ID> |
 
-Tree (new or changed folders only):
-    src/
-      lexer/    MODULE.md  token.<ext>
-      parser/   MODULE.md
+Tree: `src/<mod_a>/ (MODULE.md, <file>)`, `src/<mod_b>/ (MODULE.md)`. Dependency (acyclic): `<mod_b> -> <mod_a>`.
 
-Dependency direction (arrow = may import): parser -> lexer. No cycles.
+| Module | `L0..L6` & `Ref-ID` | Does | Does NOT do | May depend on |
+| --- | --- | --- | --- | --- |
+| src/<mod_a> | `L3.x / REF-01` | <in -> out> | <excluded> | (none) |
+| src/<mod_b> | `L3.y / REF-02` | <in -> out> | <excluded> | src/<mod_a> |
 
-| Module | Does | Does NOT do | May depend on |
-| --- | --- | --- | --- |
-| src/lexer | text -> tokens | parsing, I/O | (nothing) |
-| src/parser | tokens -> tree | reading files | src/lexer |
-
-Key interfaces (signatures and data shapes only, no bodies):
-    Token { kind, text, span }
-    lex(source: str) -> list[Token]
-
-Existing code searched for overlap: <pattern/symbol searched, hits, decision: reuse / extend / new>
+Key interfaces: `<DataShape> { <fields> }`; `<op>(<in>: <T>) -> list[<DataShape>]`
+Overlap search: `<pattern, hits, reuse / extend / new>`
 ```
 
-Scaffold check (part of the plan check): every technical choice has a reason; no module does too much (a God object has several unrelated items in "Does": split it); no module appears twice or overlaps another's "Does"; the dependency arrows have no cycle; every interface used by a module is defined once; for each "Does NOT do" or forbidden dependency there is a `Check:` line (see below); the search for overlap with existing code was actually run.
+**Check:** Choices cite `Ref-ID`; modules stay single-purpose and non-overlapping; dependency graph is acyclic; interfaces defined once; each `Does NOT do` / forbidden edge has a read-only local `Check:`.
 
-## 2. `MODULE.md` per module folder (written after approval)
+## 2. `MODULE.md` per Module Folder (Post-Approval)
 
-Keep it short. The header is what an agent reads first, so summary and keywords must be enough to decide whether to open the rest. `docs_tool.py modules` lists every `MODULE.md` in `index.md`, so write `summary` as one line (max about 120 characters) and `keywords` as a bracketed list.
+`docs_tool.py modules` indexes `MODULE.md` via 1-line `summary` (`<= 120` chars) and `keywords`:
 
 ```markdown
 ---
-summary: One line: what this module is for and what it must not do.
-keywords: [lexer, token, span]
+summary: One line: module scope and exclusion.
+keywords: [<k1>, <k2>, <k3>]
 depends_on: [src/other]
+related_refs: [reference/01, structure/01]
 status: planned
 ---
 # <module name>
 
 ## Purpose
-2-3 lines.
+2-3 lines (`L0..L6` node & `Ref-ID`).
 
 ## Boundaries
 - Does: ...
-- Does NOT do: ... (and where that lives instead)
+- Does NOT do: ... (and target module)
 - May depend on: ... Must not depend on: ...
 
 ## Interfaces
-Signatures and data shapes, no bodies. Include a short example of the code as it should look when that clarifies the contract.
-
-## Notes and diagram (optional)
-A small text or Mermaid diagram of the flow, only if it removes a question.
+Signatures and shapes (no bodies/secrets; optional diagram).
 
 ## Checks
-- `Check: <read-only command> -> <expected result>` (for example a search that must return 0 hits for a forbidden import)
+- `Check: <read-only local command> -> <expected result>`
 ```
 
-Rules:
-- Optional but useful: a one-line comment at the top of each key source file pointing to its `MODULE.md` ("Boundaries: see MODULE.md"), so an agent that opens only the file still sees the rules.
-- A `MODULE.md` is a contract written ahead of the code. It is a hypothesis until the code confirms it (the audit rule still holds); set `status: planned` first and `done` only after the checks pass.
-- Longer detail goes into the plan item or a linked file, never into the header. Do not copy the plan into the module files.
-- Contracts contain no secrets and no implementation bodies. Signature stubs as real source files are a first implementation step, created only when the user asks.
-- Boundary checks must follow the regression-check rules of `SKILL.md`: local, read-only commands only.
+Add `# Boundaries: see MODULE.md` in key files; set `status: planned` until checks pass, then `done`. Keep deep detail in plan/`reference/` docs.

@@ -1,0 +1,175 @@
+version: 1
+upgrade_skill:
+  id: upgrade-skill
+  leaf_path: library/upgrade-skill.md
+  script_path: scripts/sync_library.py
+  cache_dir: .library_cache
+skills:
+  - id: ui-ux-pro-max-skill
+    category: visual
+    repo: https://github.com/nextlevelbuilder/ui-ux-pro-max-skill
+    branch: main
+    pinned_sha: 6ec2bb58334ca3014573c4cbd4834ee3a40afd9d
+    spdx: MIT
+    type: hybrid
+    gate: Visual_Deliverable
+    leaf_path: library/visual/ui-ux-pro-max-skill.md
+    upstream_paths:
+      - README.md
+      - .claude/skills
+  - id: impeccable
+    category: visual
+    repo: https://github.com/pbakaus/impeccable
+    branch: main
+    pinned_sha: b49177d32788f2dc585c42831d845dacf1ebed2c
+    spdx: Apache-2.0
+    type: knowledge
+    gate: Visual_Deliverable
+    leaf_path: library/visual/impeccable.md
+    upstream_paths:
+      - README.md
+      - source
+  - id: vercel-agent-skills
+    category: visual
+    repo: https://github.com/vercel-labs/agent-skills
+    branch: main
+    pinned_sha: 5a37a6329fbad3666c3207392a6a7c0110e92efb
+    spdx: UNKNOWN-MIXED
+    type: knowledge
+    gate: Visual_Deliverable
+    leaf_path: library/visual/vercel-agent-skills.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: remotion-skills
+    category: visual
+    repo: https://github.com/remotion-dev/skills
+    branch: main
+    pinned_sha: 6f55706d1069e512430582ad86e4e57dc07afe1b
+    spdx: UNKNOWN-MIXED
+    type: hybrid
+    gate: Visual_Deliverable
+    leaf_path: library/visual/remotion-skills.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: cloudflare-security-audit
+    category: security
+    repo: https://github.com/cloudflare/security-audit-skill
+    branch: main
+    pinned_sha: c1c8a8c1471069fb0e188eeaff69b8e8db6564a8
+    spdx: MIT
+    type: hybrid
+    gate: Security_Deep
+    leaf_path: library/security/cloudflare-security-audit.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: trailofbits-skills
+    category: security
+    repo: https://github.com/trailofbits/skills
+    branch: main
+    pinned_sha: 149d7b21f4067765b82e67029730b42d228ef4b4
+    spdx: CC-BY-SA-4.0
+    type: knowledge
+    gate: Security_Deep
+    leaf_path: library/security/trailofbits-skills.md
+    upstream_paths:
+      - README.md
+      - plugins
+  - id: agent-browser
+    category: browser
+    repo: https://github.com/vercel-labs/agent-browser
+    branch: main
+    pinned_sha: d2dfc782ccdd79d25a9b4f0acced9321789cecb8
+    spdx: Apache-2.0
+    type: cli
+    gate: Browser_CLI
+    leaf_path: library/browser/agent-browser.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: playwright-cli
+    category: browser
+    repo: https://github.com/microsoft/playwright-cli
+    branch: main
+    pinned_sha: c872a33cec77fa03c28fa7c6d1ad99d15d04ce42
+    spdx: Apache-2.0
+    type: cli
+    gate: Browser_CLI
+    leaf_path: library/browser/playwright-cli.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: anthropics-office-mcp
+    category: office-docs
+    repo: https://github.com/anthropics/skills
+    branch: main
+    pinned_sha: e4bb5d960d87126ff3b3a8af1a104b7db67560ba
+    spdx: UNKNOWN-MIXED
+    type: hybrid
+    gate: Office_Docs_Or_MCP
+    leaf_path: library/office-docs/anthropics-office-mcp.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: huggingface-skills
+    category: ai-ml
+    repo: https://github.com/huggingface/skills
+    branch: main
+    pinned_sha: 5291c2b9365e06b175dc04817610c778623f4836
+    spdx: Apache-2.0
+    type: hybrid
+    gate: AI_ML_Hub
+    leaf_path: library/ai-ml/huggingface-skills.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: microsoft-azure-skills
+    category: infra-db-ops
+    repo: https://github.com/microsoft/skills
+    branch: main
+    pinned_sha: 47eb3888eb42aef074fcb617931bf6e5934e45d9
+    spdx: MIT
+    type: knowledge
+    gate: Infra_Cloud_Azure
+    leaf_path: library/infra-db-ops/microsoft-azure-skills.md
+    upstream_paths:
+      - README.md
+      - .github
+  - id: supabase-postgres
+    category: infra-db-ops
+    repo: https://github.com/supabase/agent-skills
+    branch: main
+    pinned_sha: c9be0e931b7930f7d02126d04774d904c381e7d7
+    spdx: MIT
+    type: knowledge
+    gate: Database_Postgres
+    leaf_path: library/infra-db-ops/supabase-postgres.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: devops-k8s-sec
+    category: infra-db-ops
+    repo: https://github.com/BagelHole/DevOps-Security-Agent-Skills
+    branch: main
+    pinned_sha: 0365f57a079b1332f95cf26e31dd2d5332a8399f
+    spdx: MIT
+    type: hybrid
+    gate: Infra_K8s_DevOps
+    leaf_path: library/infra-db-ops/devops-k8s-sec.md
+    upstream_paths:
+      - README.md
+      - skills
+  - id: sentry-debugging
+    category: infra-db-ops
+    repo: https://github.com/getsentry/skills
+    branch: main
+    pinned_sha: a582c51ee29d0f35e6ac321340796f77d43da733
+    spdx: Apache-2.0
+    type: hybrid
+    gate: Observability_Sentry
+    leaf_path: library/infra-db-ops/sentry-debugging.md
+    upstream_paths:
+      - README.md
+      - plugins

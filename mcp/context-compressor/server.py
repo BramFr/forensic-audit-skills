@@ -5,25 +5,38 @@ import copy
 import csv
 import io
 import json
+import os
 import re
 import sys
 from pathlib import Path
 from typing import Annotated, Any
 
+_CLI_MODE = __name__ == "__main__" and len(sys.argv) > 1
+
 with contextlib.redirect_stdout(sys.stderr):
-    try:
-        from fastmcp import FastMCP
-    except ImportError:
-        class FastMCP:  # type: ignore[no-redef]
-            def __init__(self, name: str) -> None:
-                self.name = name
+    class FastMCP:
+        def __init__(self, name: str) -> None:
+            self.name = name
 
-            def tool(self, **kwargs: Any):  # type: ignore[no-untyped-def]
-                return lambda fn: fn
+        def tool(self, **kwargs: Any):  # type: ignore[no-untyped-def]
+            return lambda fn: fn
 
-            def run(self) -> None:
-                pass
-    from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+        def run(self) -> None:
+            pass
+
+    _HAS_PYDANTIC = False
+    if not _CLI_MODE:
+        with contextlib.suppress(ImportError):
+            from fastmcp import FastMCP  # type: ignore[no-redef]
+        try:
+            from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+            _HAS_PYDANTIC = True
+        except ImportError:
+            pass
+    if not _HAS_PYDANTIC:
+        BaseModel = object  # type: ignore[assignment,misc]
+        AliasChoices = ConfigDict = Field = lambda *a, **kw: None  # type: ignore[assignment]
+        field_validator = lambda *a, **kw: (lambda fn: fn)  # type: ignore[assignment]
 
 mcp = FastMCP("context-compressor")
 
@@ -49,22 +62,38 @@ _HEAVY_PLAN_SECTION_PREFIXES: tuple[tuple[str, str], ...] = (
 )
 
 
+def _validate_file_path_value(value: str | list[str]) -> str | list[str]:
+    if isinstance(value, str):
+        if not value.strip():
+            raise ValueError("file_path must not be empty")
+        return value
+    if isinstance(value, list):
+        if not (1 <= len(value) <= 10):
+            raise ValueError("file_path list must contain 1 to 10 paths")
+        for item in value:
+            if not isinstance(item, str) or not item.strip():
+                raise ValueError("file_path list items must be non-empty strings")
+        return value
+    raise ValueError("file_path must be a non-empty string or list of 1..10 non-empty strings")
+
+
 class CompressContextInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    file_path: str = Field(
-        validation_alias=AliasChoices("file_path", "path", "file", "filepath"),
+    file_path: str | list[str] = Field(
+        validation_alias=AliasChoices("file_path", "paths", "files", "path", "file", "filepath"),
         description=(
-            "Relative or absolute path to a .md, .txt, .json, .py, .ts, .tsx, .js, .jsx, .yaml, .yml, .toml, .csv, or .tsv file inside the project workspace "
-            "(call as compress_context(file_path=\"...\"))."
+            "Relative/absolute path, list of 1..10 paths (file_path=[...]), 'skill-tree'/'library-tree', or 'skill:<node>'/'library:<target>' (L0+leaf) "
+            "for workspace .md/.txt/.json/.py/.ts/.js/.yaml/.toml/.csv files or directories."
         ),
     )
     section: str | None = Field(
         default=None,
         description=(
-            "Optional selector: for .md/.txt use '--frontmatter', '--headings', '--all', or one/more comma-separated heading names ('Why,Scope'); "
-            "for .py/.ts/.js use '--signatures' ('--outline') or comma-separated symbol names ('func1,ClassA'); "
-            "for .json/.yaml/.toml use comma-separated top-level keys ('routes,version')."
+            "Optional selector: '--raw-lines:A-B' / 'LA-LB' (exact lines for Edit); "
+            "for .md/.txt '--frontmatter', '--headings', '--all', 'Why,Scope', or '--raw-section:H'; "
+            "for .py '--impact:fn1,fn2'; for .py/.ts/.js '--signatures' or '--exact-symbol:fn' / 'fn,Cls'; "
+            "for .json/.yaml/.toml '--summary' or 'k1,k2'."
         ),
     )
     dsv_for_flat_lists: bool = Field(
@@ -78,7 +107,7 @@ class CompressContextInput(BaseModel):
         default=None,
         validation_alias=AliasChoices("workspace_root", "root", "cwd"),
         description=(
-            "Optional explicit workspace root directory. Defaults to current working directory; "
+            "Optional workspace root directory (or ';' / ','-separated multi-roots). Defaults to cwd; "
             "paths outside workspace_root are rejected."
         ),
     )
@@ -86,29 +115,296 @@ class CompressContextInput(BaseModel):
         default=None,
         validation_alias=AliasChoices("filter_query", "filter", "query", "keywords"),
         description=(
-            "Optional keyword filter for Markdown/#schema: tables (>= 4 columns, e.g. docs/index.md): "
-            "matching rows keep all columns, non-matching rows are projected to their first 3 columns (ID|Status|Title)."
+            "Optional keyword filter for Markdown/#schema: tables, directories (>= 4 cols: matching rows keep all cols, "
+            "others project to first 3) and .json lists/dicts."
         ),
     )
 
     @field_validator("file_path")
     @classmethod
-    def _validate_file_path(cls, value: str) -> str:
-        if not value or not value.strip():
-            raise ValueError("file_path must not be empty")
-        return value
+    def _validate_file_path(cls, value: str | list[str]) -> str | list[str]:
+        return _validate_file_path_value(value)
+
+
+_RAW_RANGE_TOKEN_RE = re.compile(r"^L?(\d+)(?:\s*-\s*L?(\d+))?$", re.IGNORECASE)
+_DIR_MAX_BYTES = 10_240
+
+
+def _parse_roots(workspace_root: str | None) -> list[Path]:
+    roots: list[Path] = []
+    if workspace_root and workspace_root.strip():
+        for chunk in workspace_root.split(os.pathsep):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if "," in chunk and not Path(chunk).exists():
+                parts = [p.strip() for p in chunk.split(",") if p.strip()]
+                if parts and all(Path(p).is_dir() for p in parts):
+                    roots.extend(Path(p).resolve() for p in parts)
+                    continue
+            roots.append(Path(chunk).resolve())
+    if not roots:
+        roots = [Path.cwd().resolve()]
+    return roots
+
+
+def _is_docs_archive_path(target: Path, root: Path | None = None) -> bool:
+    parts = [p.lower() for p in target.parts]
+    for idx in range(len(parts) - 1):
+        if parts[idx] == "docs" and parts[idx + 1] == "archive":
+            return True
+    if root is not None:
+        try:
+            rel_parts = [p.lower() for p in target.relative_to(root).parts]
+            if root.name.lower() == "docs" and rel_parts and rel_parts[0] == "archive":
+                return True
+        except ValueError:
+            pass
+    return False
+
+
+def _targets_docs_archive(file_path: str, workspace_root: str | None) -> bool:
+    try:
+        roots = _parse_roots(workspace_root)
+        p = Path(file_path)
+        if p.is_absolute():
+            resolved = p.resolve()
+            return any(resolved.is_relative_to(r) and _is_docs_archive_path(resolved, r) for r in roots)
+        for r in roots:
+            resolved = (r / p).resolve()
+            if any(resolved.is_relative_to(root) for root in roots) and _is_docs_archive_path(resolved, r):
+                return True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return False
+
+
+def _resolve_safe_targets(file_path: str, workspace_root: str | None) -> list[tuple[Path, Path]]:
+    try:
+        roots = _parse_roots(workspace_root)
+        p = Path(file_path)
+        if p.is_absolute():
+            resolved = p.resolve()
+            for r in roots:
+                if (
+                    resolved.is_relative_to(r)
+                    and not _is_docs_archive_path(resolved, r)
+                    and (resolved.is_file() or resolved.is_dir())
+                ):
+                    return [(r, resolved)]
+            return []
+        matches: list[tuple[Path, Path]] = []
+        seen: set[Path] = set()
+        for r in roots:
+            target = (r / p).resolve()
+            if (
+                target not in seen
+                and any(target.is_relative_to(root) for root in roots)
+                and not _is_docs_archive_path(target, r)
+                and (target.is_file() or target.is_dir())
+            ):
+                seen.add(target)
+                matches.append((r, target))
+        return matches
+    except (OSError, RuntimeError, ValueError):
+        return []
 
 
 def _resolve_safe_path(file_path: str, workspace_root: str | None) -> Path | None:
-    """Resolve target path and verify it stays strictly within workspace_root and is a file."""
-    try:
-        root = Path(workspace_root).resolve() if workspace_root else Path.cwd().resolve()
-        target = (root / file_path).resolve()
-    except (OSError, RuntimeError, ValueError):
+    """Resolve target path strictly within workspace_root roots."""
+    targets = _resolve_safe_targets(file_path, workspace_root)
+    return targets[0][1] if targets else None
+
+
+def _compress_directory(
+    dir_targets: list[tuple[Path, Path]],
+    file_path: str,
+    filter_query: str | None,
+    include_brief: bool = True,
+) -> str:
+    md_items: list[tuple[str, Path]] = []
+    seen_files: set[Path] = set()
+    multi_root = len({r for r, _ in dir_targets}) > 1
+    root_names = [r.name for r, _ in dir_targets]
+    dup_names = len(root_names) != len(set(root_names))
+    for idx_root, (root, folder) in enumerate(dir_targets):
+        res_root = root.resolve()
+        for md in sorted(p for p in folder.rglob("*.md") if p.is_file()):
+            res_md = md.resolve()
+            if not res_md.is_relative_to(res_root):
+                continue
+            if _is_docs_archive_path(res_md, res_root) or _is_docs_archive_path(res_md, folder):
+                continue
+            if res_md in seen_files:
+                continue
+            seen_files.add(res_md)
+            rel = res_md.relative_to(res_root).as_posix()
+            if multi_root:
+                tag = f"root{idx_root + 1}_{root.name}" if dup_names else root.name
+                rel = f"{tag}/{rel}"
+            md_items.append((rel, res_md))
+
+    if not md_items:
+        return f"ERROR: Geen .md-bestanden gevonden in map '{file_path}'."
+
+    terms = _extract_filter_terms(filter_query)
+    entries: list[tuple[tuple[int, int, str], list[str]]] = []
+    for rel, md in md_items:
+        try:
+            text = md.read_text(encoding="utf-8-sig")
+        except Exception:
+            continue
+        fm_raw = _extract_frontmatter(text) or ""
+        fm_title, fm_summary, fm_tags = "", "", ""
+        for fl in fm_raw.splitlines():
+            if ":" in fl:
+                k, _, v = fl.partition(":")
+                kl = k.strip().lower()
+                if kl == "title":
+                    fm_title = v.strip()
+                elif kl == "summary":
+                    fm_summary = v.strip()
+                elif kl == "tags":
+                    fm_tags = v.strip().strip("[]").replace(", ", ",")
+        fm_hay = f"{fm_title} {fm_summary} {fm_tags}".lower()
+        fm_hits = sum(t in fm_hay for t in terms) if terms else 0
+
+        body = text.split("---", 2)[2] if fm_raw and text.lstrip().startswith("---") else text
+        blocks: list[tuple[str, list[str]]] = []
+        cur_header, cur_rows, md_buf, in_fence = "", [], [], False
+        for ln in body.splitlines():
+            if _FENCE_RE.match(ln):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            st = ln.strip()
+            if _is_md_table_line(st):
+                md_buf.append(st)
+                continue
+            if md_buf:
+                dsv_lines = _format_table_block(md_buf, convert_to_dsv=True, compact_tags=True)
+                if dsv_lines and dsv_lines[0].startswith("#schema:"):
+                    blocks.append((dsv_lines[0], dsv_lines[1:]))
+                md_buf = []
+            if st.startswith("#schema:"):
+                if cur_header and cur_rows:
+                    blocks.append((cur_header, cur_rows))
+                cur_header, cur_rows = st, []
+            elif cur_header and "|" in st and not st.startswith("#"):
+                cur_rows.append(st)
+            elif not st or st.startswith("#"):
+                if cur_header and cur_rows:
+                    blocks.append((cur_header, cur_rows))
+                cur_header, cur_rows = "", []
+        if md_buf:
+            dsv_lines = _format_table_block(md_buf, convert_to_dsv=True, compact_tags=True)
+            if dsv_lines and dsv_lines[0].startswith("#schema:"):
+                blocks.append((dsv_lines[0], dsv_lines[1:]))
+        if cur_header and cur_rows:
+            blocks.append((cur_header, cur_rows))
+
+        row_hit_counts = [sum(t in r.lower() for t in terms) for _, rows in blocks for r in rows]
+        max_rh = max(row_hit_counts, default=0)
+        total_rh = sum(row_hit_counts)
+        if terms and fm_hits == 0 and max_rh == 0:
+            continue
+
+        file_lines = [f"## {rel}" + (f" [tags:{fm_tags}]" if fm_tags else "")]
+        if not terms and fm_summary:
+            file_lines.append(fm_summary)
+        for hdr, rows in blocks:
+            col_cnt = len(_UNESCAPED_PIPE_RE.split(hdr[8:]))
+            file_lines.append(hdr)
+            matched_rows: list[str] = []
+            other_rows: list[str] = []
+            for r in rows:
+                rh = sum(t in r.lower() for t in terms) if terms else 1
+                if rh > 0 or (terms and max_rh == 0 and fm_hits > 0):
+                    matched_rows.append(r)
+                else:
+                    parts = _UNESCAPED_PIPE_RE.split(r)
+                    other_rows.append("|".join(parts[:3]) if col_cnt >= 4 and len(parts) >= 4 else r)
+            file_lines.extend(matched_rows)
+            file_lines.extend(other_rows)
+        entries.append(((-max_rh, -(total_rh + fm_hits), rel), file_lines))
+
+    if not entries:
+        return f"Geen overeenkomsten voor '{filter_query}' in '{file_path}' ({len(md_items)} bestanden doorzocht)."
+    if terms:
+        entries.sort(key=lambda item: item[0])
+
+    cap_notice = "\n<!-- truncated to <=10240 B -->"
+    pb_reserve = 0
+    if include_brief and dir_targets and os.environ.get("COMPRESS_CONTEXT_BRIEF", "1").strip() != "0":
+        import sys as _sys
+        _d = str(Path(__file__).resolve().parent)
+        if _d not in _sys.path:
+            _sys.path.insert(0, _d)
+        import brief_helper
+        if brief_helper.discover_playbook_docs(dir_targets[0][1], str(dir_targets[0][0])):
+            pb_reserve = 160
+    hard_cap = _DIR_MAX_BYTES - len(cap_notice.encode("utf-8")) - pb_reserve
+    out_lines: list[str] = []
+    cur_bytes = 0
+    truncated = False
+    for _, lines_blk in entries:
+        for ln in lines_blk:
+            ln_b = len(ln.encode("utf-8")) + (1 if out_lines else 0)
+            if cur_bytes + ln_b > hard_cap:
+                truncated = True
+                break
+            out_lines.append(ln)
+            cur_bytes += ln_b
+        if truncated:
+            break
+    res = "\n".join(out_lines)
+    if truncated:
+        res = f"{res}{cap_notice}" if res else cap_notice.lstrip()
+    if include_brief and dir_targets and os.environ.get("COMPRESS_CONTEXT_BRIEF", "1").strip() != "0":
+        _d = str(Path(__file__).resolve().parent)
+        if _d not in sys.path:
+            sys.path.insert(0, _d)
+        import brief_helper
+        res = brief_helper.append_auto_playbook_brief(
+            res,
+            path_hint=dir_targets[0][1],
+            workspace_root=str(dir_targets[0][0]),
+            query=filter_query,
+            budget_cap=_DIR_MAX_BYTES,
+        )
+    return res
+
+
+def _extract_raw_line_ranges(raw_text: str, raw_sec: str, file_path: str) -> str | None:
+    """Fast-path O(N) exact raw line slicer when raw_sec is '--raw-lines[: ]A-B' or 'LA-LB[,LC-LD]'."""
+    s = raw_sec.strip()
+    low = s.lower()
+    if low.startswith(("--raw-lines", "raw-lines:", "raw-lines ")):
+        spec = s.split("raw-lines", 1)[1].lstrip(": ").strip()
+        if not spec:
+            return f"ERROR: Ongeldige regel-selector '{raw_sec}' voor '{file_path}'."
+    elif re.match(r"^L\d+(?:\s*-\s*L?\d+)?(?:\s*,\s*L?\d+(?:\s*-\s*L?\d+)?)*$", s, re.IGNORECASE):
+        spec = s
+    else:
         return None
-    if not target.is_relative_to(root) or not target.is_file():
-        return None
-    return target
+    tokens = [t.strip() for t in spec.split(",") if t.strip()]
+    if not tokens:
+        return f"ERROR: Ongeldige regel-selector '{raw_sec}' voor '{file_path}'."
+    lines = raw_text.splitlines()
+    n = len(lines)
+    blocks: list[str] = []
+    for tok in tokens:
+        m = _RAW_RANGE_TOKEN_RE.match(tok)
+        if not m:
+            return f"ERROR: Ongeldige regel-selector '{raw_sec}' voor '{file_path}'."
+        a = int(m.group(1))
+        b = int(m.group(2)) if m.group(2) else a
+        if a < 1 or b < a or (n == 0) or a > n:
+            return f"ERROR: Regelbereik '{tok}' buiten bestand (1..{n}) in '{file_path}'."
+        b_clamped = min(b, n)
+        blocks.append(f"# L{a}-L{b_clamped}\n" + "\n".join(lines[a - 1 : b_clamped]))
+    return "\n\n".join(blocks)
 
 
 def _is_scalar(value: Any) -> bool:
@@ -167,21 +463,42 @@ def _list_to_pipe_dsv(data: list[dict[str, Any]], all_keys: list[str]) -> str:
     return "\n".join(lines)
 
 
+def _summarize_json_value(v: Any) -> str:
+    if isinstance(v, list):
+        cols = list(v[0].keys())[:10] if v and isinstance(v[0], dict) else []
+        return f"list[{len(v)}]" + (f" cols=[{','.join(str(c) for c in cols)}]" if cols else "")
+    if isinstance(v, dict):
+        ks = list(v.keys())[:10]
+        return f"dict[{len(v)}] keys=[{','.join(str(k) for k in ks)}]"
+    return json.dumps(v, ensure_ascii=False)
+
+
 def _compress_json_content(
     raw_text: str,
     dsv_for_flat_lists: bool,
     file_path: str,
     section: str | None = None,
+    filter_query: str | None = None,
 ) -> str:
     try:
         data = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         return f"ERROR: Ongeldige JSON in '{file_path}': {exc}"
 
-    if section is not None and section.strip():
+    sec_clean = section.strip() if section else ""
+    sec_low = sec_clean.lower()
+    if sec_low in ("--summary", "--outline", "--signatures") or (
+        sec_low in ("summary", "outline", "signatures")
+        and not (isinstance(data, dict) and sec_clean.casefold() in {k.casefold() for k in data.keys() if isinstance(k, str)})
+    ):
+        if isinstance(data, dict):
+            return "\n".join(f"{k}: {_summarize_json_value(v)}" for k, v in data.items())
+        return _summarize_json_value(data)
+
+    if sec_clean:
         if not isinstance(data, dict):
             return f"ERROR: Sectie-extractie op JSON vereist een JSON-object in '{file_path}'."
-        req_keys = [k.strip() for k in section.split(",") if k.strip()]
+        req_keys = [k.strip() for k in sec_clean.split(",") if k.strip()]
         resolved_keys: list[str] = []
         lower_map = {k.casefold(): k for k in data.keys() if isinstance(k, str)}
         for rk in req_keys:
@@ -200,6 +517,29 @@ def _compress_json_content(
                 data = {resolved_keys[0]: single_val}
         else:
             data = {k: data[k] for k in resolved_keys}
+
+    terms = _extract_filter_terms(filter_query)
+    if terms:
+        def _matches_item(item: Any) -> bool:
+            hay = json.dumps(item, ensure_ascii=False).lower()
+            return any(t in hay for t in terms)
+
+        if isinstance(data, list):
+            data = [it for it in data if _matches_item(it)]
+        elif isinstance(data, dict):
+            has_list = any(isinstance(v, list) for v in data.values())
+            if has_list:
+                filtered_dict: dict[str, Any] = {}
+                for k, v in data.items():
+                    if isinstance(v, list):
+                        filtered_dict[k] = [it for it in v if _matches_item(it)]
+                    elif _is_scalar(v) or (isinstance(v, dict) and len(v) <= 8):
+                        filtered_dict[k] = v
+                    elif _matches_item({k: v}):
+                        filtered_dict[k] = v
+                data = filtered_dict
+            else:
+                data = {k: v for k, v in data.items() if _matches_item({k: v})}
 
     if dsv_for_flat_lists:
         eligible, all_keys = _can_convert_to_pipe_dsv(data)
@@ -397,7 +737,7 @@ def _extract_python_code(raw_text: str, section: str | None, file_path: str) -> 
         return "\n".join(out)
 
     sec_clean = section.strip()
-    if sec_clean in ("--signatures", "--outline"):
+    if sec_clean.lower() in ("--signatures", "--outline", "signatures", "outline"):
         out_sig: list[str] = []
         for node in tree.body:
             if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -486,7 +826,7 @@ def _extract_js_ts_code(raw_text: str, section: str | None, file_path: str) -> s
         return "\n".join(out)
 
     sec_clean = section.strip()
-    if sec_clean in ("--signatures", "--outline"):
+    if sec_clean.lower() in ("--signatures", "--outline", "signatures", "outline"):
         sig_lines: list[str] = []
         for idx, line in enumerate(lines, start=1):
             stripped = line.strip()
@@ -560,6 +900,8 @@ def _strip_heavy_plan_sections(text: str) -> tuple[str, str | None]:
         re.search(rf"^{key}\s*:", fm, re.IGNORECASE | re.MULTILINE)
         for key in ("id", "category", "status")
     ):
+        return text, None
+    if re.search(r"^category\s*:\s*(?:web_evidence|playbook)\s*$", fm, re.IGNORECASE | re.MULTILINE):
         return text, None
 
     lines = text.splitlines()
@@ -889,10 +1231,31 @@ def _compact_table_line(line: str) -> str:
     return "|" + "|".join(compacted_cells) + "|"
 
 
+_SLASH_ID_TERM_RE = re.compile(r"[A-Za-z0-9_]+/\d{2,}")
+
+
 def _extract_filter_terms(filter_query: str | None) -> list[str]:
     if not filter_query or not filter_query.strip():
         return []
-    terms = [t.lower() for t in re.split(r"\W+", filter_query) if len(t) >= 2]
+    terms: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        low = tok.lower()
+        if low and low not in seen:
+            seen.add(low)
+            terms.append(low)
+
+    pos = 0
+    for m in _SLASH_ID_TERM_RE.finditer(filter_query):
+        for t in re.split(r"\W+", filter_query[pos : m.start()]):
+            if len(t) >= 2:
+                _add(t)
+        _add(m.group(0))
+        pos = m.end()
+    for t in re.split(r"\W+", filter_query[pos:]):
+        if len(t) >= 2:
+            _add(t)
     if not terms:
         terms = [filter_query.strip().lower()]
     return terms
@@ -918,31 +1281,103 @@ def _format_table_block(
             filter_terms = _extract_filter_terms(filter_query)
             data_rows = table_lines[2:]
             total_rows = len(data_rows)
-            for row_idx, row_line in enumerate(data_rows):
+            parsed_rows: list[tuple[list[str], bool]] = []
+            for row_line in data_rows:
                 cells = _split_md_table_cells(row_line)
                 raw_row_lower = row_line.lower()
                 if compact_tags:
-                    if compact_tags == "section" and is_doc_index and cells and re.match(r"^[a-z]+/\d+-", cells[0]):
+                    if compact_tags == "section" and is_doc_index and cells and re.match(r"^[a-z_]+/\d+-", cells[0]):
                         cells[0] = _link_ident(cells[0])
                     if tag_cols:
                         for col_idx in tag_cols:
                             if col_idx < len(cells):
                                 cells[col_idx] = cells[col_idx].replace(", ", ",")
+                is_match = False
                 if filter_terms and len(header_cells) >= 4:
                     haystack = raw_row_lower + " " + " ".join(cells).lower()
-                    if not any(term in haystack for term in filter_terms):
+                    is_match = any(term in haystack for term in filter_terms)
+                parsed_rows.append((cells, is_match))
+
+            if filter_terms and len(header_cells) >= 4:
+                matched_count = sum(1 for _, m in parsed_rows if m)
+                omit_non_matching_done = (
+                    is_doc_index and compact_tags == "section" and total_rows > 60 and matched_count > 0
+                )
+                omitted = 0
+                for cells, is_match in parsed_rows:
+                    if omit_non_matching_done and not is_match:
+                        status = cells[1].strip().lower() if len(cells) > 1 else ""
+                        if status in ("done", "superseded"):
+                            omitted += 1
+                            continue
+                    elif not is_match:
                         cells = cells[:3]
-                elif (
+                    dsv_lines.append("|".join(cells))
+                if omitted:
+                    dsv_lines.append(
+                        f"# ... ({omitted} non-matching done/superseded rows omitted by filter_query)"
+                    )
+                return dsv_lines
+
+            out_rows: list[tuple[list[str], bool]] = []
+            omitted_old = 0
+            for row_idx, (cells, _) in enumerate(parsed_rows):
+                stripped_tags = False
+                if (
                     not filter_terms
                     and is_doc_index
                     and compact_tags == "section"
                     and total_rows > 18
                     and len(cells) > 1
-                    and cells[1].strip().lower() == "done"
-                    and tag_cols
+                    and cells[1].strip().lower() in ("done", "superseded")
                 ):
-                    cells = [c for idx_c, c in enumerate(cells) if idx_c not in tag_cols]
-                dsv_lines.append("|".join(cells))
+                    if total_rows > 90:
+                        if not cells[0].startswith("playbook/"):
+                            if row_idx < total_rows - 47:
+                                omitted_old += 1
+                                continue
+                            if row_idx < total_rows - 12:
+                                cells = cells[:3]
+                            elif tag_cols:
+                                cells = [c for idx_c, c in enumerate(cells) if idx_c not in tag_cols]
+                                stripped_tags = True
+                        elif tag_cols:
+                            cells = [c for idx_c, c in enumerate(cells) if idx_c not in tag_cols]
+                            stripped_tags = True
+                    elif total_rows > 75:
+                        if row_idx < total_rows - 6 and not cells[0].startswith("playbook/"):
+                            cells = cells[:3]
+                        elif tag_cols:
+                            cells = [c for idx_c, c in enumerate(cells) if idx_c not in tag_cols]
+                            stripped_tags = True
+                    elif (
+                        total_rows > 45
+                        and row_idx < total_rows - 16
+                        and not cells[0].startswith(("web_evidence/", "playbook/"))
+                    ):
+                        cells = cells[:3]
+                    elif tag_cols:
+                        cells = [c for idx_c, c in enumerate(cells) if idx_c not in tag_cols]
+                        stripped_tags = True
+                out_rows.append((cells, stripped_tags))
+            gt3_rows = [(c, st) for c, st in out_rows if len(c) > 3]
+            if (
+                not filter_terms
+                and is_doc_index
+                and compact_tags == "section"
+                and total_rows > 18
+                and tag_cols
+                and gt3_rows
+                and all(st for _, st in gt3_rows)
+            ):
+                dsv_lines[0] = "#schema:" + "|".join(
+                    h for idx_h, h in enumerate(header_cells) if idx_h not in tag_cols
+                )
+            dsv_lines.extend("|".join(c) for c, _ in out_rows)
+            if omitted_old:
+                dsv_lines.append(
+                    f"# ... ({omitted_old} older done/superseded rows omitted; pass filter_query= to search)"
+                )
             return dsv_lines
     return [_compact_table_line(tl) for tl in table_lines]
 
@@ -1129,90 +1564,509 @@ def _compact_md_links(line: str) -> str:
     return "".join(out)
 
 
-@mcp.tool(output_schema=None)
-def compress_context(
-    file_path: Annotated[
-        str,
-        Field(
-            validation_alias=AliasChoices("file_path", "path", "file", "filepath"),
-            description=(
-                "Relative or absolute path to a .md, .txt, .json, .py, .ts, .tsx, .js, .jsx, .yaml, .yml, .toml, .csv, or .tsv file inside the project workspace "
-                "(call as compress_context(file_path=\"...\"))."
-            ),
-        ),
-    ],
-    section: Annotated[
-        str | None,
-        Field(
-            default=None,
-            description=(
-                "Optional selector: for .md/.txt use '--frontmatter', '--headings', '--all', or one/more comma-separated heading names ('Why,Scope'); "
-                "for .py/.ts/.js use '--signatures' ('--outline') or comma-separated symbol names ('func1,ClassA'); "
-                "for .json/.yaml/.toml use comma-separated top-level keys ('routes,version')."
-            ),
-        ),
-    ] = None,
-    dsv_for_flat_lists: Annotated[
-        bool,
-        Field(
-            default=True,
-            description=(
-                "When True (default), converts flat, dense JSON lists (top-level or nested under dict keys), "
-                "Markdown tables (>= 2 data rows), and .csv/.tsv files into Positional Pipe-DSV (#schema:col1|col2...)."
-            ),
-        ),
-    ] = True,
-    workspace_root: Annotated[
-        str | None,
-        Field(
-            default=None,
-            validation_alias=AliasChoices("workspace_root", "root", "cwd"),
-            description=(
-                "Optional explicit workspace root directory. Defaults to current working directory; "
-                "paths outside workspace_root are rejected."
-            ),
-        ),
-    ] = None,
-    filter_query: Annotated[
-        str | None,
-        Field(
-            default=None,
-            validation_alias=AliasChoices("filter_query", "filter", "query", "keywords"),
-            description=(
-                "Optional keyword filter for Markdown/#schema: tables (>= 4 columns, e.g. docs/index.md): "
-                "matching rows keep all columns, non-matching rows are projected to their first 3 columns (ID|Status|Title)."
-            ),
-        ),
-    ] = None,
-) -> str:
-    """Losslessly compress a workspace .md, .txt, .json, .py, .ts, .js, .yaml, .toml, or .csv file for context packs.
 
-    Supports Markdown section extraction (--frontmatter, --headings, --all, or multi-section A,B,C),
-    tiered table column projection via filter_query, automatic slim plan-reads on ./docs/<cat>/NN-*.md when section=None (keeping 2-column Decisions Question|Decision and Scope Out),
-    Python/TS/JS AST --signatures and symbol extraction, table/CSV/JSON Positional Pipe-DSV (#schema:col1|col2...)
-    for flat lists with N >= 2, and RFC 8259 JSON/YAML/TOML compaction.
-    """
-    validated = CompressContextInput(
-        file_path=file_path,
-        section=section,
-        dsv_for_flat_lists=dsv_for_flat_lists,
-        workspace_root=workspace_root,
-        filter_query=filter_query,
+_SKILL_TREE_L0_REL = Path("docs-first-planner/references/tree/l0-kernel-invariants.md")
+_SKILL_TREE_NODES: dict[str, tuple[str, str, str]] = {
+    "fp/intake": (
+        "docs-first-planner/references/tree/l1-intake-and-tree.md",
+        "l0",
+        "Phases 0-1.5 Intent, Dual-Anchor, L0..L6",
+    ),
+    "fp/dimensions": (
+        "docs-first-planner/references/tree/l1-architect-dimensions.md",
+        "l0",
+        "Step 0D, D1-D7, 8-part analysis, Gate A/B",
+    ),
+    "fp/grill": (
+        "docs-first-planner/references/tree/l1-grill-and-verification.md",
+        "l0",
+        "Phases 2.5-3.5 Route A/B/C, Grill, Verify",
+    ),
+    "fp/gates": (
+        "docs-first-planner/references/tree/l1-plan-and-gates.md",
+        "l0",
+        "Phase 4 Plan check, Gates 8-10, Triple Oracle",
+    ),
+    "fp/execute": (
+        "docs-first-planner/references/tree/l1-execution-handoff.md",
+        "l0",
+        "Phases 8-11 Model Tiering, Waves, Blind Judge",
+    ),
+    "planner/core": (
+        "docs-first-planner/SKILL.md",
+        "l0",
+        "Docs-first-planner router Phases 0-5",
+    ),
+    "planner/persist": (
+        "docs-first-planner/references/tree/persist-phase5.md",
+        "l0",
+        "Phase 5 Persist, Status, index, Regression",
+    ),
+    "visual/tree": (
+        "docs-first-planner/references/tree/visual-tree.md",
+        "l0",
+        "Visual_Deliverable hub, L0..L6 & Reference reuse",
+    ),
+    "visual/gate": (
+        "docs-first-planner/references/tree/visual-vision-gate.md",
+        "l0",
+        "Blueprint, 3-Pass Assembly, PNG Gate, V1..V4",
+    ),
+    "evidence/self-learning": (
+        "docs-first-planner/references/self-learning-evidence.md",
+        "l0",
+        "Path C v2, Playbooks, Claim-Support Judge",
+    ),
+    "execution/shared": (
+        "docs-first-planner/references/shared-execution-rules.md",
+        "l0",
+        "Shared search, delegation, batching, safety",
+    ),
+    "audit/brief": (
+        "docs-first-planner/references/audit-brief.md",
+        "l0",
+        "Phase 2 P1-P10 forensic audit brief",
+    ),
+    "audit/principles": (
+        "forensic-audit/references/tree/l1-audit-principles.md",
+        "l0",
+        "Principles 1-7, ASR, P1-P10 selection, 7-step fix",
+    ),
+    "audit/loop": (
+        "forensic-audit/references/tree/l1-audit-loop.md",
+        "l0",
+        "Phase 2 Steps 1-5, Step 2B, Statuses",
+    ),
+    "audit/report": (
+        "forensic-audit/references/tree/l1-audit-reporting.md",
+        "l0",
+        "Verdict rules, Compact & Full audit reports",
+    ),
+    "sec/scope": (
+        "forensic-security-audit/references/tree/l1-sec-scope.md",
+        "l0",
+        "Security P1-8, Phase 0-1, 15 Categories, T1..T10",
+    ),
+    "sec/loop": (
+        "forensic-security-audit/references/tree/l1-sec-loop.md",
+        "l0",
+        "Phase 3 loop, Phase 4 fixes, 2-Wave, Planner mode",
+    ),
+    "sec/report": (
+        "forensic-security-audit/references/tree/l1-sec-reporting.md",
+        "l0",
+        "Phase 5 Attribution, Verdict, Compact/Full",
+    ),
+    "site/crawl": (
+        "forensic-site-audit/references/tree/l1-site-crawl.md",
+        "l0",
+        "Constraints 1-8, Phase 0 Crawl, P1-P10, Steps 1-2",
+    ),
+    "site/loop": (
+        "forensic-site-audit/references/tree/l1-site-loop.md",
+        "l0",
+        "Phase 2 Steps 3-5, Visual Oracle, 7-step fix",
+    ),
+    "site/handover": (
+        "forensic-site-audit/references/tree/l1-site-handover.md",
+        "l0",
+        "Phase 3 RED-GREEN, Phase 4 Handover, Context",
+    ),
+}
+
+
+def _find_skills_root(workspace_root: str | None) -> Path | None:
+    """Locate skills/ root containing docs-first-planner/references/tree/."""
+    candidates: list[Path] = []
+    for root in _parse_roots(workspace_root):
+        candidates.append(root / "skills")
+        if root.name == "skills":
+            candidates.append(root)
+    cur = Path.cwd().resolve()
+    for _ in range(6):
+        candidates.append(cur / "skills")
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    repo_guess = Path(__file__).resolve().parents[2] / "skills"
+    candidates.append(repo_guess)
+    candidates.append(Path.home() / ".gemini" / "config" / "skills")
+
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            res = cand.resolve()
+        except Exception:
+            continue
+        if res in seen:
+            continue
+        seen.add(res)
+        if (res / _SKILL_TREE_L0_REL).is_file():
+            return res
+    return None
+
+
+def _render_skill_tree_manifest() -> str:
+    lines = [
+        "# Skill-Tree Manifest (L0 -> L1/L2)",
+        'Use compress_context(file_path="skill:<node>") to load L0 kernel + target leaf (<=10 KB).',
+        "#schema:node|parent|trigger",
+    ]
+    for node_id, (_, parent, trigger) in _SKILL_TREE_NODES.items():
+        lines.append(f"skill:{node_id}|{parent}|{trigger}")
+    return "\n".join(lines)
+
+
+def _trim_utf8_lines(text: str, cap: int, marker: str = "\n... [truncated; pass section= or filter_query=]") -> str:
+    if len(text.encode("utf-8")) <= cap:
+        return text
+    avail = max(80, cap - len(marker.encode("utf-8")))
+    kept: list[str] = []
+    used = 0
+    for ln in text.splitlines():
+        b = len(ln.encode("utf-8")) + (1 if kept else 0)
+        if used + b > avail:
+            break
+        kept.append(ln)
+        used += b
+    body = "\n".join(kept) if kept else text.encode("utf-8")[:avail].decode("utf-8", errors="ignore")
+    return body + marker
+
+
+def _parse_no_l0_section(v_section: str | None) -> tuple[bool, str]:
+    raw_sec = (v_section or "").strip()
+    if not raw_sec:
+        return False, ""
+    parts = [p.strip() for p in raw_sec.split(",") if p.strip()]
+    kept = [p for p in parts if p.lower() != "--no-l0"]
+    return len(kept) != len(parts), ",".join(kept)
+
+
+def _extract_md_leaf(
+    leaf_raw: str, v_section: str | None, label: str, v_dsv: bool, v_filter: str | None,
+) -> tuple[bool, str | None, str]:
+    """Shared Markdown leaf extractor for skill: and library: nodes."""
+    no_l0, raw_sec = _parse_no_l0_section(v_section)
+    if raw_sec and raw_sec.lower() not in ("--all", "all"):
+        if raw_sec.lower() in ("--headings", "headings"):
+            return no_l0, None, _extract_markdown_headings(leaf_raw) or ""
+        if raw_sec.lower() in ("--frontmatter", "frontmatter"):
+            fm = _extract_frontmatter(leaf_raw)
+            return (no_l0, f"ERROR: Geen frontmatter gevonden in '{label}'.", "") if fm is None else (no_l0, None, fm)
+        lines = leaf_raw.splitlines()
+        queries = [q.strip() for q in raw_sec.split(",") if q.strip()]
+        raw_ranges: list[tuple[int, int]] = []
+        full_rng = _extract_markdown_section_range(lines, raw_sec) if len(queries) > 1 else None
+        if full_rng is not None and all((_extract_markdown_section_range(lines, q) in (None, full_rng)) for q in queries):
+            raw_ranges.append(full_rng)
+        else:
+            for q in queries:
+                rng = _extract_markdown_section_range(lines, q)
+                if rng is not None:
+                    raw_ranges.append(rng)
+            if not raw_ranges and full_rng is not None:
+                raw_ranges.append(full_rng)
+        merged = _merge_section_ranges(raw_ranges)
+        if not merged:
+            return no_l0, f"ERROR: Sectie '{v_section}' niet gevonden in '{label}'.", ""
+        extracted = "\n".join("\n".join(lines[s:e]) for s, e in merged)
+        return no_l0, None, _compact_markdown_or_text(
+            extracted, compact_tables=v_dsv, strip_html_comments=True, section_mode=True, filter_query=v_filter,
+        )
+    return no_l0, None, _compact_markdown_or_text(
+        leaf_raw, compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=v_filter,
     )
 
-    target = _resolve_safe_path(validated.file_path, validated.workspace_root)
+
+def _resolve_skill_tree_target(
+    v_file_path: str,
+    v_section: str | None,
+    v_dsv: bool,
+    v_root: str | None,
+    v_filter: str | None,
+) -> tuple[str, bool, Path | None] | None:
+    """Resolve virtual skill-tree / skill:<node> paths with mandatory L0 ancestor bundling."""
+    cleaned = v_file_path.strip()
+    low = cleaned.lower()
+    if low == "skill-tree":
+        return _render_skill_tree_manifest(), False, None
+    if not low.startswith("skill:"):
+        return None
+    node_id = low[6:].strip()
+    if node_id not in _SKILL_TREE_NODES:
+        hint_ids = ", ".join(f"skill:{k}" for k in _SKILL_TREE_NODES)
+        return (
+            f"ERROR: Unknown skill-tree node '{cleaned}'. Available nodes: {hint_ids}\n\n"
+            + _render_skill_tree_manifest(),
+            False,
+            None,
+        )
+    skills_root = _find_skills_root(v_root)
+    if skills_root is None:
+        return (
+            f"ERROR: Skill-tree root not found for '{cleaned}' "
+            "(expected skills/docs-first-planner/references/tree/l0-kernel-invariants.md).",
+            False,
+            None,
+        )
+    rel_leaf, _, _ = _SKILL_TREE_NODES[node_id]
+    leaf_file = skills_root / rel_leaf
+    if not leaf_file.is_file():
+        return f"ERROR: Skill-tree leaf file missing for '{cleaned}': '{rel_leaf}'.", False, None
+
+    no_l0, err, leaf_comp = _extract_md_leaf(leaf_file.read_text(encoding="utf-8-sig"), v_section, cleaned, v_dsv, v_filter)
+    if err is not None:
+        return err, False, None
+
+    if no_l0:
+        leaf_hdr = f"# === skill:{node_id} ===\n"
+        return f"{leaf_hdr}{_trim_utf8_lines(leaf_comp, max(256, _DIR_MAX_BYTES - len(leaf_hdr.encode('utf-8'))))}", False, None
+
+    l0_comp = _compact_markdown_or_text(
+        (skills_root / _SKILL_TREE_L0_REL).read_text(encoding="utf-8-sig"),
+        compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None,
+    )
+    l0_hdr = f"# === L0 Kernel Invariants (mandatory ancestor) ===\n{l0_comp}\n\n# === skill:{node_id} ===\n"
+    return f"{l0_hdr}{_trim_utf8_lines(leaf_comp, max(256, _DIR_MAX_BYTES - len(l0_hdr.encode('utf-8'))))}", False, None
+
+
+_LIBRARY_CATEGORY_ORDER = ("visual", "security", "browser", "office-docs", "ai-ml", "infra-db-ops")
+_LIBRARY_CAT_MAX_BYTES = 3500
+_LIBRARY_INDEX_MAX_BYTES = 1200
+
+
+def _resolve_library_target(
+    v_file_path: str, v_section: str | None, v_dsv: bool, v_root: str | None, v_filter: str | None,
+) -> tuple[str, bool, Path | None] | None:
+    """Resolve library-tree and library:<cat|cat/skill|skill|search|upgrade> targets."""
+    cleaned = v_file_path.strip()
+    low = cleaned.lower()
+    if low != "library-tree" and not low.startswith("library:"):
+        return None
+
+    def _find_lib_root() -> Path | None:
+        cands: list[Path] = []
+        for root in _parse_roots(v_root):
+            cands.append(root / "library")
+            if root.name == "library":
+                cands.append(root)
+        cur = Path.cwd().resolve()
+        for _ in range(6):
+            cands.append(cur / "library")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        cands.extend([Path(__file__).resolve().parents[2] / "library", Path.home() / ".gemini" / "config" / "library"])
+        seen: set[Path] = set()
+        for c in cands:
+            try:
+                res = c.resolve()
+            except Exception:
+                continue
+            if res not in seen:
+                seen.add(res)
+                if (res / "index.md").is_file() and (res / "registry.yaml").is_file():
+                    return res
+        return None
+
+    def _bundle_l0(body_text: str, no_l0: bool) -> str:
+        if not no_l0:
+            sroot = _find_skills_root(v_root)
+            if sroot is not None and (sroot / _SKILL_TREE_L0_REL).is_file():
+                l0_comp = _compact_markdown_or_text(
+                    (sroot / _SKILL_TREE_L0_REL).read_text(encoding="utf-8-sig"),
+                    compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None,
+                )
+                l0_hdr = f"# === L0 Kernel Invariants (mandatory ancestor) ===\n{l0_comp}\n\n"
+                return l0_hdr + _trim_utf8_lines(body_text, max(256, _DIR_MAX_BYTES - len(l0_hdr.encode("utf-8"))))
+        return _trim_utf8_lines(body_text, _DIR_MAX_BYTES)
+
+    def _load_catalog(lib_root: Path) -> tuple[list[str], dict[str, list[str]], dict[str, dict[str, str]]]:
+        dir_cats = [d.name for d in sorted(lib_root.iterdir()) if d.is_dir() and not d.name.startswith(".") and (d / "index.md").is_file()]
+        order_idx = {c: i for i, c in enumerate(_LIBRARY_CATEGORY_ORDER)}
+        categories = sorted(dir_cats, key=lambda c: (order_idx.get(c, 999), c))
+        reg_meta: dict[str, dict[str, str]] = {}
+        in_skills, cur_row = False, None
+        for raw in (lib_root / "registry.yaml").read_text(encoding="utf-8-sig").splitlines():
+            st = raw.strip()
+            if not st or st.startswith("#"):
+                continue
+            ind = len(raw) - len(raw.lstrip(" "))
+            if ind == 0:
+                in_skills, cur_row = st.startswith("skills:"), None
+            elif in_skills and ind == 2 and st.startswith("- "):
+                cur_row = {}
+                if ":" in st[2:]:
+                    k, _, v = st[2:].strip().partition(":")
+                    cur_row[k.strip()] = v.strip().strip("'\"")
+                    if k.strip() == "id":
+                        reg_meta[cur_row["id"].lower()] = cur_row
+            elif in_skills and cur_row is not None and ind == 4 and ":" in st and not st.startswith("-"):
+                k, _, v = st.partition(":")
+                cur_row[k.strip()] = v.strip().strip("'\"")
+                if k.strip() == "id":
+                    reg_meta[cur_row["id"].lower()] = cur_row
+
+        cat_skills: dict[str, list[str]] = {}
+        skill_meta: dict[str, dict[str, str]] = {}
+        for cat in categories:
+            cat_dir = lib_root / cat
+            triggers: dict[str, str] = {}
+            for ln in (cat_dir / "index.md").read_text(encoding="utf-8-sig").splitlines():
+                st = ln.strip()
+                if st and not st.startswith("#") and "|" in st:
+                    parts = _UNESCAPED_PIPE_RE.split(st)
+                    if len(parts) >= 5:
+                        triggers[parts[0].strip().lower()] = parts[4].strip()
+            leaves = [p.stem.lower() for p in sorted(cat_dir.glob("*.md")) if p.stem.lower() not in ("index", "_policy")]
+            cat_skills[cat] = leaves
+            for sid in leaves:
+                rm = reg_meta.get(sid, {})
+                skill_meta[f"{cat}/{sid}"] = {
+                    "id": sid, "category": cat, "gate": rm.get("gate", ""), "spdx": rm.get("spdx", ""),
+                    "type": rm.get("type", ""), "repo": rm.get("repo", ""), "trigger_when": triggers.get(sid, ""),
+                    "leaf_hay": (cat_dir / f"{sid}.md").read_text(encoding="utf-8-sig").lower(),
+                }
+        return categories, cat_skills, skill_meta
+
+    lib_root = _find_lib_root()
+    if lib_root is None:
+        return f"ERROR: Library root not found for '{cleaned}' (expected library/index.md and library/registry.yaml).", False, None
+
+    if low == "library-tree":
+        comp = _compact_markdown_or_text(
+            (lib_root / "index.md").read_text(encoding="utf-8-sig"),
+            compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=v_filter,
+        )
+        return _trim_utf8_lines(comp, _LIBRARY_INDEX_MAX_BYTES), False, None
+
+    spec = low[8:].strip()
+    if spec in ("upgrade", "upgrade-skill"):
+        upg_file = lib_root / "upgrade-skill.md"
+        if not upg_file.is_file():
+            return "ERROR: Missing library/upgrade-skill.md.", False, None
+        no_l0, err, leaf_comp = _extract_md_leaf(upg_file.read_text(encoding="utf-8-sig"), v_section, cleaned, v_dsv, v_filter)
+        if err is not None:
+            return err, False, None
+        return _bundle_l0(f"# === library:upgrade ===\n{leaf_comp}", no_l0), False, None
+
+    categories, cat_skills, skill_meta = _load_catalog(lib_root)
+
+    if spec == "search":
+        terms = _extract_filter_terms(v_filter)
+        matched_rows: list[tuple[int, str]] = []
+        for key, meta in skill_meta.items():
+            hay = " ".join([key, meta["id"], meta["category"], meta["gate"], meta["spdx"], meta["type"], meta["trigger_when"], meta["leaf_hay"]]).lower()
+            if not terms or any(t in hay for t in terms):
+                score = sum(1 for t in terms if t in hay) if terms else 1
+                matched_rows.append((-score, f"library:{key}|{meta['category']}|{meta['gate']}|{meta['spdx']}|{meta['type']}|{meta['trigger_when']}"))
+        if not matched_rows:
+            return f"Geen library-skills gevonden voor '{v_filter}'. Beschikbare categorieen: {', '.join(categories)} (gebruik library-tree of library:search).", False, None
+        if terms:
+            matched_rows.sort(key=lambda it: it[0])
+        lines = ["# Skill-Library Search" + (f" (query: {v_filter})" if v_filter else " (all 14 skills)"), "#schema:target|category|gate|spdx|type|trigger_when", *(r for _, r in matched_rows)]
+        return _trim_utf8_lines("\n".join(lines), _DIR_MAX_BYTES), False, None
+
+    if spec in categories:
+        cat_dir = lib_root / spec
+        idx_comp = _compact_markdown_or_text((cat_dir / "index.md").read_text(encoding="utf-8-sig"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=v_filter)
+        pol_file = cat_dir / "_policy.md"
+        combined = f"# === library:{spec} ===\n{idx_comp}"
+        if pol_file.is_file():
+            pol_comp = _compact_markdown_or_text(pol_file.read_text(encoding="utf-8-sig"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+            combined += f"\n\n# === library:{spec}/_policy ===\n{pol_comp}"
+        return _trim_utf8_lines(combined, _LIBRARY_CAT_MAX_BYTES), False, None
+
+    resolved_cat, resolved_skill = "", ""
+    if "/" in spec:
+        parts = spec.split("/")
+        if len(parts) == 2 and parts[0] in categories and parts[1] in cat_skills.get(parts[0], []):
+            resolved_cat, resolved_skill = parts[0], parts[1]
+    elif spec and spec not in ("index", "_policy"):
+        hits = [c for c in categories if spec in cat_skills.get(c, [])]
+        if len(hits) == 1:
+            resolved_cat, resolved_skill = hits[0], spec
+        elif len(hits) > 1:
+            return f"ERROR: Ambiguous library skill '{cleaned}'. Specify one of: {', '.join(f'library:{c}/{spec}' for c in hits)}", False, None
+
+    if not resolved_cat or not resolved_skill:
+        manifest = _compact_markdown_or_text((lib_root / "index.md").read_text(encoding="utf-8-sig"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+        return (
+            f"ERROR: Unknown library target '{cleaned}'. Categories: {', '.join(f'library:{c}' for c in categories)}. "
+            f"Skills: {', '.join(f'library:{k}' for k in skill_meta)}\n\n{manifest}",
+            False, None,
+        )
+
+    cat_dir = lib_root / resolved_cat
+    no_l0, err, leaf_comp = _extract_md_leaf((cat_dir / f"{resolved_skill}.md").read_text(encoding="utf-8-sig"), v_section, cleaned, v_dsv, v_filter)
+    if err is not None:
+        return err, False, None
+    pol_file = cat_dir / "_policy.md"
+    pol_block = ""
+    if pol_file.is_file():
+        pol_comp = _compact_markdown_or_text(pol_file.read_text(encoding="utf-8-sig"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+        pol_block = f"# === library:{resolved_cat}/_policy ===\n{pol_comp}\n\n"
+    return _bundle_l0(f"{pol_block}# === library:{resolved_cat}/{resolved_skill} ===\n{leaf_comp}", no_l0), False, None
+
+
+def _compress_single_target(
+    v_file_path: str,
+    v_section: str | None,
+    v_dsv: bool,
+    v_root: str | None,
+    v_filter: str | None,
+    *,
+    include_brief: bool = True,
+) -> tuple[str, bool, Path | None]:
+    """Compress one validated file, directory, skill-tree, or library node; return (text, is_exact_mode, brief_target_path)."""
+    skill_hit = _resolve_skill_tree_target(v_file_path, v_section, v_dsv, v_root, v_filter)
+    if skill_hit is not None:
+        return skill_hit
+    lib_hit = _resolve_library_target(v_file_path, v_section, v_dsv, v_root, v_filter)
+    if lib_hit is not None:
+        return lib_hit
+    targets = _resolve_safe_targets(v_file_path, v_root)
+    if not targets:
+        if _targets_docs_archive(v_file_path, v_root):
+            return (
+                "ERROR: Target is in docs/archive/ — blocked to prevent stale side-quest context rot.",
+                False,
+                None,
+            )
+        return f"ERROR: Pad buiten workspace of bestand niet gevonden: '{v_file_path}'.", False, None
+    if targets[0][1].is_dir():
+        dir_targets = [(r, t) for r, t in targets if t.is_dir()]
+        out = _compress_directory(dir_targets, v_file_path, v_filter, include_brief=include_brief)
+        brief_path = None if out.startswith("ERROR:") else dir_targets[0][1]
+        return out, False, brief_path
+    target = next((t for _, t in targets if t.is_file()), None)
     if target is None:
-        return f"ERROR: Pad buiten workspace of bestand niet gevonden: '{validated.file_path}'."
+        return f"ERROR: Pad buiten workspace of bestand niet gevonden: '{v_file_path}'.", False, None
 
     try:
         raw_text = target.read_text(encoding="utf-8")
     except Exception as exc:
-        return f"ERROR: Kan bestand '{validated.file_path}' niet lezen: {exc}"
+        return f"ERROR: Kan bestand '{v_file_path}' niet lezen: {exc}", False, None
+
+    raw_sec = (v_section or "").strip()
+    if raw_sec:
+        raw_lines_out = _extract_raw_line_ranges(raw_text, raw_sec, v_file_path)
+        if raw_lines_out is not None:
+            return raw_lines_out, True, None
+
+    exact_mode = False
+    for pfx in ("--exact-symbol", "--raw-symbol", "--raw-section", "exact-symbol:", "raw-symbol:", "raw-section:"):
+        if raw_sec.lower().startswith(pfx):
+            raw_sec = raw_sec[len(pfx) :].lstrip(": ").strip()
+            exact_mode = True
+            if not raw_sec:
+                return f"ERROR: Lege selector '{v_section}' in '{v_file_path}'.", True, None
+            break
 
     suffix = target.suffix.lower()
-    raw_sec = (validated.section or "").strip()
-    force_all = raw_sec.lower() in ("--all", "all")
-    full_mode = not raw_sec or force_all
+    force_all = (not exact_mode) and raw_sec.lower() in ("--all", "all")
+    full_mode = (not exact_mode) and (not raw_sec or force_all)
+    eff_sec = None if force_all else (raw_sec or None)
 
     def _guard(result: str) -> str:
         # L4: full-file mode never returns output longer than the raw file.
@@ -1223,53 +2077,54 @@ def compress_context(
     if suffix == ".json":
         return _guard(_compress_json_content(
             raw_text,
-            dsv_for_flat_lists=validated.dsv_for_flat_lists,
-            file_path=validated.file_path,
-            section=None if force_all else validated.section,
-        ))
+            dsv_for_flat_lists=v_dsv,
+            file_path=v_file_path,
+            section=eff_sec,
+            filter_query=v_filter,
+        )), False, None
 
     if suffix in (".csv", ".tsv"):
         return _guard(_compress_csv_or_tsv(
             raw_text,
             delimiter="\t" if suffix == ".tsv" else ",",
-            dsv_for_flat_lists=validated.dsv_for_flat_lists,
-        ))
+            dsv_for_flat_lists=v_dsv,
+        )), False, None
 
     if suffix in (".yaml", ".yml", ".toml"):
         return _guard(_compress_yaml_or_toml(
             raw_text,
-            section=None if force_all else validated.section,
-            file_path=validated.file_path,
-        ))
+            section=eff_sec,
+            file_path=v_file_path,
+        )), False, None
 
     if suffix == ".py":
         return _guard(_extract_python_code(
             raw_text,
-            section=None if force_all else validated.section,
-            file_path=validated.file_path,
-        ))
+            section=eff_sec,
+            file_path=v_file_path,
+        )), exact_mode, None
 
     if suffix in _CODE_EXTENSIONS:
         return _guard(_extract_js_ts_code(
             raw_text,
-            section=None if force_all else validated.section,
-            file_path=validated.file_path,
-        ))
+            section=eff_sec,
+            file_path=v_file_path,
+        )), exact_mode, None
 
     content = raw_text
     plan_notice: str | None = None
     if not full_mode:
         sec_clean = raw_sec
-        if sec_clean == "--frontmatter":
+        if sec_clean.lower() in ("--frontmatter", "frontmatter"):
             fm = _extract_frontmatter(content)
             if fm is None:
-                return f"ERROR: Geen frontmatter gevonden in '{validated.file_path}'."
-            return fm
-        if sec_clean == "--headings":
+                return f"ERROR: Geen frontmatter gevonden in '{v_file_path}'.", False, None
+            return fm, False, None
+        if sec_clean.lower() in ("--headings", "headings"):
             hd = _extract_markdown_headings(content)
             if hd is None:
-                return f"ERROR: Geen headings gevonden in '{validated.file_path}'."
-            return hd
+                return f"ERROR: Geen headings gevonden in '{v_file_path}'.", False, None
+            return hd, False, None
 
         lines = content.splitlines()
         queries = [q.strip() for q in sec_clean.split(",") if q.strip()]
@@ -1290,7 +2145,11 @@ def compress_context(
 
         merged_ranges = _merge_section_ranges(raw_ranges)
         if not merged_ranges:
-            return f"ERROR: Sectie '{validated.section}' niet gevonden in '{validated.file_path}'."
+            return f"ERROR: Sectie '{v_section}' niet gevonden in '{v_file_path}'.", exact_mode, None
+        if exact_mode:
+            return "\n\n".join(
+                f"# L{s + 1}-L{e}\n" + "\n".join(lines[s:e]) for s, e in merged_ranges
+            ), True, None
         extracted_sections = ["\n".join(lines[s:e]) for s, e in merged_ranges]
         content = "\n".join(extracted_sections)
     elif not force_all and suffix == ".md":
@@ -1298,15 +2157,771 @@ def compress_context(
 
     compacted = _compact_markdown_or_text(
         content,
-        compact_tables=validated.dsv_for_flat_lists,
+        compact_tables=v_dsv,
         strip_html_comments=True,
         section_mode=not full_mode,
-        filter_query=validated.filter_query,
+        filter_query=v_filter,
     )
     if plan_notice:
         compacted = f"{compacted}\n{plan_notice}" if compacted else plan_notice
-    return _guard(compacted)
+    compacted = _guard(compacted)
+    if force_all:
+        return compacted, False, None
+    if not include_brief or os.environ.get("COMPRESS_CONTEXT_BRIEF", "1").strip() == "0":
+        return compacted, False, target
+    _d = str(Path(__file__).resolve().parent)
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
+    import brief_helper
+    file_budget = 4500 if (plan_notice is not None or target.parent.name == "web_evidence") else _DIR_MAX_BYTES
+    q_hint = v_filter or (target.stem if full_mode else raw_sec)
+    out_with_brief = brief_helper.append_auto_playbook_brief(
+        compacted,
+        path_hint=target,
+        workspace_root=v_root,
+        query=q_hint,
+        budget_cap=file_budget,
+    )
+    return out_with_brief, False, target
+
+
+def _fit_batch_blocks(rendered_items: list[tuple[str, str]], content_budget: int) -> str:
+    """Join multi-path blocks cleanly within content_budget using water-filling slack allocation."""
+    blocks = [f"# === {p} ===\n{out}" for p, out in rendered_items]
+    sizes = [len(b.encode("utf-8")) for b in blocks]
+    n = len(blocks)
+    sep_total = 2 * (n - 1)
+    if sum(sizes) + sep_total <= content_budget:
+        return "\n\n".join(blocks)
+
+    avail = max(0, content_budget - sep_total)
+    allocs = [0] * n
+    rem_avail = avail
+    rem_cnt = n
+    for idx in sorted(range(n), key=lambda i: sizes[i]):
+        share = rem_avail // rem_cnt
+        take = min(sizes[idx], share)
+        allocs[idx] = take
+        rem_avail -= take
+        rem_cnt -= 1
+
+    trunc_marker = "\n<!-- truncated -->"
+    trunc_b = len(trunc_marker.encode("utf-8"))
+    fitted: list[str] = []
+    for (item_path, item_out), blk, sz, alloc in zip(rendered_items, blocks, sizes, allocs):
+        if sz <= alloc:
+            fitted.append(blk)
+            continue
+        hdr = f"# === {item_path} ===\n"
+        hdr_b = len(hdr.encode("utf-8"))
+        if alloc <= hdr_b + trunc_b:
+            raw_cut = (hdr + item_out).encode("utf-8")[:alloc].decode("utf-8", errors="ignore")
+            fitted.append(raw_cut)
+            continue
+        body_cap = alloc - hdr_b - trunc_b
+        kept_lines: list[str] = []
+        used = 0
+        for ln in item_out.splitlines():
+            ln_b = len(ln.encode("utf-8")) + (1 if kept_lines else 0)
+            if used + ln_b > body_cap:
+                break
+            kept_lines.append(ln)
+            used += ln_b
+        if kept_lines:
+            body_txt = "\n".join(kept_lines)
+        else:
+            body_txt = item_out.encode("utf-8")[:body_cap].decode("utf-8", errors="ignore")
+        fitted.append(f"{hdr}{body_txt}{trunc_marker}")
+    return "\n\n".join(fitted)
+
+
+_SKIP_IMPACT_PARTS = frozenset({
+    ".git", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", "dist", "build",
+})
+
+
+def _extract_ast_list_strings(expr: ast.AST | None, var_strs: dict[str, set[str]]) -> set[str]:
+    out: set[str] = set()
+    if expr is None:
+        return out
+    for sub in ast.walk(expr):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            out.add(sub.value)
+        elif isinstance(sub, ast.Name) and sub.id in var_strs:
+            out.update(var_strs[sub.id])
+        elif isinstance(sub, ast.Call):
+            for a in sub.args:
+                if isinstance(a, ast.Name) and a.id in var_strs:
+                    out.update(var_strs[a.id])
+    return out
+
+
+class _AstImpactCollector(ast.NodeVisitor):
+    """Collect Python definitions, call sites, imports, and CLI dispatches via stdlib ast."""
+
+    def __init__(self) -> None:
+        self.scope_stack: list[str] = []
+        self.defs: list[dict[str, Any]] = []
+        self.calls: list[dict[str, Any]] = []
+        self.imports: list[dict[str, Any]] = []
+        self.var_strings: dict[str, set[str]] = {}
+        self.scope_argv_strings: dict[str, list[tuple[int, set[str]]]] = {}
+        self.cli_dispatches: list[tuple[int, str, set[str]]] = []
+
+    def _current_scope(self) -> str:
+        return ".".join(self.scope_stack) if self.scope_stack else "<module>"
+
+    @staticmethod
+    def _dotted_name(node: ast.AST) -> str:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            base = _AstImpactCollector._dotted_name(node.value)
+            return f"{base}.{node.attr}" if base else node.attr
+        return ""
+
+    def _visit_def(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> None:
+        self.scope_stack.append(node.name)
+        qual = self._current_scope()
+        start_line = min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])])
+        self.defs.append(
+            {
+                "name": node.name,
+                "qualname": qual,
+                "lineno": start_line,
+                "end_lineno": getattr(node, "end_lineno", node.lineno) or node.lineno,
+            }
+        )
+        self.generic_visit(node)
+        self.scope_stack.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_def(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_def(node)
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        self._visit_def(node)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self.imports.append(
+            {
+                "module": "",
+                "names": [a.name for a in node.names],
+                "lineno": node.lineno,
+            }
+        )
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self.imports.append(
+            {
+                "module": node.module or "",
+                "names": [a.name for a in node.names],
+                "lineno": node.lineno,
+            }
+        )
+        self.generic_visit(node)
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        strs = _extract_ast_list_strings(node.value, self.var_strings)
+        for tgt in node.targets:
+            dname = self._dotted_name(tgt)
+            if dname == "sys.argv":
+                self.scope_argv_strings.setdefault(self._current_scope(), []).append(
+                    (node.lineno, strs)
+                )
+            elif isinstance(tgt, ast.Name) and strs:
+                self.var_strings.setdefault(tgt.id, set()).update(strs)
+        self.generic_visit(node)
+
+    def visit_Return(self, node: ast.Return) -> None:
+        scope = self._current_scope().split(".")[-1]
+        strs = _extract_ast_list_strings(node.value, self.var_strings)
+        if scope and strs:
+            self.var_strings.setdefault(scope, set()).update(strs)
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        fn = node.func
+        callee = (
+            fn.id
+            if isinstance(fn, ast.Name)
+            else (fn.attr if isinstance(fn, ast.Attribute) else "")
+        )
+        qualified_callee = self._dotted_name(fn)
+        str_args = [
+            arg.value
+            for arg in node.args
+            if isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+        ]
+        all_call_strs: set[str] = set()
+        for arg in node.args:
+            all_call_strs.update(_extract_ast_list_strings(arg, self.var_strings))
+
+        scope = self._current_scope()
+        if qualified_callee == "runpy.run_path":
+            argv_entries = self.scope_argv_strings.get(scope, [])
+            merged = set(all_call_strs)
+            for _, st in argv_entries:
+                merged.update(st)
+            if merged:
+                for ln, st in argv_entries:
+                    if st:
+                        self.cli_dispatches.append((ln, f"cli-dispatch:{scope}", merged))
+                self.cli_dispatches.append((node.lineno, f"cli-dispatch:{scope}", merged))
+        elif callee in {"run", "check_output", "Popen", "call"} and all_call_strs:
+            self.cli_dispatches.append((node.lineno, f"cli-dispatch:{qualified_callee or callee}", all_call_strs))
+
+        self.calls.append(
+            {
+                "caller": scope,
+                "callee": callee,
+                "qualified_callee": qualified_callee,
+                "lineno": node.lineno,
+                "str_args": str_args,
+            }
+        )
+        self.generic_visit(node)
+
+
+def _merge_impact_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not windows:
+        return []
+    ordered = sorted(windows)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_s, prev_e = merged[-1]
+        if start <= prev_e + 1:
+            merged[-1] = (prev_s, max(prev_e, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _compress_ast_impact(scan_targets: list[tuple[Path, Path]], raw_symbols: str) -> str:
+    """Cross-file stdlib AST impact slicer returning exact defining/caller/import windows <= 10,240 B."""
+    target_symbols = list(dict.fromkeys(s.strip() for s in raw_symbols.split(",") if s.strip()))
+    if not target_symbols:
+        return "ERROR: Geef minstens één symbool op voor --impact (bijv. --impact:fn1,fn2)."
+    target_set = set(target_symbols)
+    short_names = {s.split(".")[-1] for s in target_symbols}
+
+    py_entries: list[tuple[str, Path]] = []
+    seen_files: set[Path] = set()
+    for root, target in scan_targets:
+        res_root = root.resolve()
+        if target.is_file():
+            res_fp = target.resolve()
+            if (
+                res_fp.suffix.lower() == ".py"
+                and res_fp.is_relative_to(res_root)
+                and not _is_docs_archive_path(res_fp, res_root)
+                and res_fp not in seen_files
+            ):
+                seen_files.add(res_fp)
+                py_entries.append((res_fp.relative_to(res_root).as_posix(), res_fp))
+            continue
+        for fp in sorted(target.rglob("*.py")):
+            if not fp.is_file():
+                continue
+            res_fp = fp.resolve()
+            if res_fp in seen_files or not res_fp.is_relative_to(res_root):
+                continue
+            if _is_docs_archive_path(res_fp, res_root):
+                continue
+            if set(res_fp.relative_to(res_root).parts) & _SKIP_IMPACT_PARTS:
+                continue
+            seen_files.add(res_fp)
+            py_entries.append((res_fp.relative_to(res_root).as_posix(), res_fp))
+
+    if not py_entries:
+        return "ERROR: Geen .py-bestanden gevonden voor --impact."
+
+    files_idx: dict[str, dict[str, Any]] = {}
+    for rel, fp in sorted(py_entries, key=lambda x: (x[0], str(x[1]))):
+        try:
+            text = fp.read_text(encoding="utf-8-sig")
+            tree = ast.parse(text, filename=rel)
+        except (OSError, UnicodeDecodeError, SyntaxError):
+            continue
+        collector = _AstImpactCollector()
+        collector.visit(tree)
+        rel_key = rel
+        if rel_key in files_idx:
+            cand = f"{fp.parent.name}/{rel}"
+            rel_key = cand if cand not in files_idx else str(fp)
+        files_idx[rel_key] = {
+            "lines": text.splitlines(),
+            "raw_bytes": len(text.encode("utf-8")),
+            "defs": collector.defs,
+            "calls": collector.calls,
+            "imports": collector.imports,
+            "cli_dispatches": collector.cli_dispatches,
+        }
+
+    if not files_idx:
+        return "ERROR: Geen geldig Python-bestand gevonden voor --impact."
+
+    impacted_windows: dict[str, list[tuple[int, int]]] = {}
+    impacted_reasons: dict[str, list[str]] = {}
+
+    def _add_hit(rel: str, start: int, end: int, reason: str) -> None:
+        max_ln = len(files_idx[rel]["lines"])
+        if max_ln <= 0:
+            return
+        s = max(1, start)
+        e = min(max_ln, end)
+        impacted_windows.setdefault(rel, []).append((s, e))
+        reasons = impacted_reasons.setdefault(rel, [])
+        if reason not in reasons:
+            reasons.append(reason)
+
+    defining_files: set[str] = set()
+    defining_names: set[str] = set()
+    match_cli_tokens = {s.lower() for s in short_names} | {
+        s[4:].lower() for s in short_names if s.startswith("cmd_") and len(s) > 4
+    }
+    is_entry_query = bool(short_names & {"main", "cli", "app"})
+    for rel, fdata in files_idx.items():
+        defs_by_name: dict[str, list[dict[str, Any]]] = {}
+        defs_by_qual: dict[str, dict[str, Any]] = {}
+        for d in fdata["defs"]:
+            defs_by_name.setdefault(d["name"], []).append(d)
+            defs_by_qual[d["qualname"]] = d
+        matched_defs: list[dict[str, Any]] = []
+        seen_def_keys: set[tuple[str, int]] = set()
+        for sym in target_symbols:
+            cands = [defs_by_qual[sym]] if sym in defs_by_qual else defs_by_name.get(sym, [])
+            for md in cands:
+                dk = (md["qualname"], md["lineno"])
+                if dk not in seen_def_keys:
+                    seen_def_keys.add(dk)
+                    matched_defs.append(md)
+        if not matched_defs:
+            continue
+        defining_files.add(rel)
+        defining_names.add(Path(rel).name)
+        seeds = {d["name"] for d in matched_defs}
+        frontier = set(seeds)
+        visited = set(seeds)
+        while frontier:
+            nxt: set[str] = set()
+            for c in fdata["calls"]:
+                if c["callee"] in frontier:
+                    caller = c["caller"].split(".")[-1]
+                    _add_hit(rel, c["lineno"] - 1, c["lineno"] + 1, f"call:{c['callee']}")
+                    if caller in defs_by_name and caller not in visited:
+                        visited.add(caller)
+                        nxt.add(caller)
+            frontier = nxt
+        for d in matched_defs:
+            _add_hit(rel, d["lineno"], d["end_lineno"], f"def:{d['qualname']}")
+
+    for rel, fdata in files_idx.items():
+        if rel not in defining_files:
+            for imp in fdata["imports"]:
+                if any(
+                    n in target_set or n in short_names or any(n.endswith(f".{s}") for s in short_names)
+                    for n in imp["names"]
+                ):
+                    mod_lbl = imp["module"] or ",".join(imp["names"][:2])
+                    _add_hit(rel, imp["lineno"], imp["lineno"], f"import:{mod_lbl}")
+        for c in fdata["calls"]:
+            callee = c["callee"]
+            qcallee = c["qualified_callee"]
+            if (callee in short_names or qcallee in target_set) and rel not in defining_files:
+                _add_hit(rel, c["lineno"] - 1, c["lineno"] + 1, f"call:{callee}")
+        if rel not in defining_files and defining_names:
+            for ln, reason, tokens in fdata["cli_dispatches"]:
+                tok_lows = {tok.lower() for tok in tokens}
+                has_script = any(dname.lower() in tl for tl in tok_lows for dname in defining_names)
+                has_subcmd = is_entry_query or bool(tok_lows & match_cli_tokens)
+                if has_script and has_subcmd:
+                    _add_hit(rel, ln - 1, ln + 1, reason)
+
+    if not impacted_windows:
+        return (
+            f"ERROR: Geen definities of referenties gevonden voor --impact '{raw_symbols}' "
+            f"({len(files_idx)} .py-bestanden gescand)."
+        )
+
+    ordered_rels = sorted(
+        impacted_windows,
+        key=lambda r: (0 if r in defining_files else 1, r),
+    )
+    summary_rows = ["#schema:file|reasons|line_windows|slice_bytes|full_bytes"]
+    slice_blocks: list[str] = []
+    for rel in ordered_rels:
+        fdata = files_idx[rel]
+        lines = fdata["lines"]
+        merged = _merge_impact_windows(impacted_windows[rel])
+        file_slices = [
+            f"# --- {rel}:L{s}-L{e} ---\n" + "\n".join(lines[s - 1 : e])
+            for s, e in merged
+        ]
+        slice_txt = "\n".join(file_slices)
+        slice_blocks.append(slice_txt)
+        win_str = ",".join(f"L{s}-L{e}" for s, e in merged)
+        reasons_str = ",".join(impacted_reasons[rel])
+        summary_rows.append(
+            f"{rel}|{reasons_str}|{win_str}|{len(slice_txt.encode('utf-8'))}|{fdata['raw_bytes']}"
+        )
+
+    header = (
+        f"# AST --impact: {', '.join(target_symbols)} "
+        f"(scanned={len(files_idx)} files, impacted={len(ordered_rels)} files)"
+    )
+    rendered = "\n".join([header, *summary_rows, "", *slice_blocks])
+    return _trim_utf8_lines(
+        rendered,
+        _DIR_MAX_BYTES,
+        marker="\n... [truncated; narrow --impact symbols or path]",
+    )
+
+
+@mcp.tool(output_schema=None)
+def compress_context(
+    file_path: Annotated[
+        str | list[str],
+        Field(
+            validation_alias=AliasChoices("file_path", "paths", "files", "path", "file", "filepath"),
+            description=(
+                "Relative/absolute path, list of 1..10 paths (file_path=[...]), 'skill-tree'/'library-tree' "
+                "(external domains: visual/UI/Remotion, security, browser-CLI, office-docs, ai-ml, infra-db-ops/Azure/Postgres/K8s/Sentry), "
+                "or 'skill:<node>'/'library:<target>' (L0+leaf) for workspace .md/.txt/.json/.py/.ts/.js/.yaml/.toml/.csv files or directories."
+            ),
+        ),
+    ],
+    section: Annotated[
+        str | None,
+        Field(
+            default=None,
+            description=(
+                "Optional selector: '--raw-lines:A-B' / 'LA-LB' (exact lines for Edit); "
+                "for .md/.txt '--frontmatter', '--headings', '--all', 'Why,Scope', or '--raw-section:H'; "
+                "for .py '--impact:fn1,fn2'; for .py/.ts/.js '--signatures' or '--exact-symbol:fn' / 'fn,Cls'; "
+                "for .json/.yaml/.toml '--summary' or 'k1,k2'."
+            ),
+        ),
+    ] = None,
+    dsv_for_flat_lists: Annotated[
+        bool,
+        Field(
+            default=True,
+            description=(
+                "When True (default), converts flat, dense JSON lists (top-level or nested under dict keys), "
+                "Markdown tables (>= 2 data rows), and .csv/.tsv files into Positional Pipe-DSV (#schema:col1|col2...)."
+            ),
+        ),
+    ] = True,
+    workspace_root: Annotated[
+        str | None,
+        Field(
+            default=None,
+            validation_alias=AliasChoices("workspace_root", "root", "cwd"),
+            description=(
+                "Optional workspace root directory (or ';' / ','-separated multi-roots). Defaults to cwd; "
+                "paths outside workspace_root are rejected."
+            ),
+        ),
+    ] = None,
+    filter_query: Annotated[
+        str | None,
+        Field(
+            default=None,
+            validation_alias=AliasChoices("filter_query", "filter", "query", "keywords"),
+            description=(
+                "Optional keyword filter for Markdown/#schema: tables, directories (>= 4 cols: matching rows keep all cols, "
+                "others project to first 3) and .json lists/dicts."
+            ),
+        ),
+    ] = None,
+) -> str:
+    """Losslessly compress workspace files/dirs (file_path="..." or file_path=[...], <=10) or resolve skill-tree / library-tree / skill:<node> / library:<target> (MCP + CLI).
+
+    Supports single or batch (file_path=[...]) reads, skill-tree / library-tree / skill:<node> / library:<target> (auto-bundles L0 kernel + policy + leaf <=10 KB), directory lookup (docs/web_evidence + filter_query <=10 KB), edit-safe exact slicing (--raw-lines:A-B / LA-LB, --exact-symbol:fn, --raw-section:H),
+    Markdown sections (--frontmatter, --headings, --all, A,B,C) & slim plan-reads, tiered table & JSON filter_query,
+    JSON --summary, Python/TS/JS AST --signatures & symbols, Pipe-DSV (#schema:) and RFC 8259 compaction.
+    """
+    if _CLI_MODE or not _HAS_PYDANTIC:
+        v_file_path = _validate_file_path_value(file_path)
+        v_section, v_dsv, v_root, v_filter = (
+            section,
+            bool(dsv_for_flat_lists),
+            workspace_root,
+            filter_query,
+        )
+    else:
+        validated = CompressContextInput(
+            file_path=file_path,
+            section=section,
+            dsv_for_flat_lists=dsv_for_flat_lists,
+            workspace_root=workspace_root,
+            filter_query=filter_query,
+        )
+        v_file_path, v_section, v_dsv, v_root, v_filter = (
+            validated.file_path,
+            validated.section,
+            validated.dsv_for_flat_lists,
+            validated.workspace_root,
+            validated.filter_query,
+        )
+
+    if isinstance(v_file_path, list):
+        if len(v_file_path) == 1:
+            v_file_path = v_file_path[0]
+
+    raw_sec_top = (v_section or "").strip()
+    low_sec_top = raw_sec_top.lower()
+    if low_sec_top.startswith(("--impact", "impact:")):
+        impact_spec = (
+            raw_sec_top[len("--impact") :]
+            if low_sec_top.startswith("--impact")
+            else raw_sec_top[len("impact:") :]
+        )
+        impact_spec = impact_spec.lstrip(":= ").strip()
+        paths_to_scan = v_file_path if isinstance(v_file_path, list) else [v_file_path]
+        scan_targets: list[tuple[Path, Path]] = []
+        seen_scan: set[Path] = set()
+        for sp in paths_to_scan:
+            if _targets_docs_archive(sp, v_root):
+                return "ERROR: Target is in docs/archive/ — blocked to prevent stale side-quest context rot."
+            for r, t in _resolve_safe_targets(sp, v_root):
+                if t not in seen_scan:
+                    seen_scan.add(t)
+                    scan_targets.append((r, t))
+        if not scan_targets:
+            return f"ERROR: Pad buiten workspace of bestand niet gevonden: '{v_file_path}'."
+        return _compress_ast_impact(scan_targets, impact_spec)
+
+    if isinstance(v_file_path, list):
+        if len(v_file_path) == 1:
+            v_file_path = v_file_path[0]
+        else:
+            no_l0_batch, clean_batch_sec = _parse_no_l0_section(v_section)
+            rendered_items: list[tuple[str, str]] = []
+            any_exact = False
+            brief_target: Path | None = None
+            for item_path in v_file_path:
+                is_virtual_item = item_path.strip().lower().startswith(("skill:", "library:"))
+                item_sec = v_section if is_virtual_item else (clean_batch_sec or None)
+                item_out, item_exact, item_brief = _compress_single_target(
+                    item_path,
+                    item_sec,
+                    v_dsv,
+                    v_root,
+                    v_filter,
+                    include_brief=False,
+                )
+                rendered_items.append((item_path, item_out))
+                if item_exact:
+                    any_exact = True
+                if brief_target is None and item_brief is not None:
+                    brief_target = item_brief
+
+            if any_exact:
+                blocks_out: list[str] = []
+                cur_bytes = 0
+                n_items = len(rendered_items)
+                for idx_item, (item_path, item_out) in enumerate(rendered_items):
+                    blk = f"# === {item_path} ===\n{item_out}"
+                    sep_b = 2 if blocks_out else 0
+                    blk_b = len(blk.encode("utf-8"))
+                    reserve_err = 0
+                    if idx_item >= 1 and idx_item < n_items - 1:
+                        nxt_err = f"\n\n# ERROR: Batch budget ({_DIR_MAX_BYTES} B) reached before '{v_file_path[idx_item + 1]}'; fetch remaining paths in a 2nd call."
+                        reserve_err = len(nxt_err.encode("utf-8"))
+                    if (idx_item == 0 and blk_b > _DIR_MAX_BYTES) or (
+                        idx_item >= 1 and cur_bytes + sep_b + blk_b + reserve_err > _DIR_MAX_BYTES
+                    ):
+                        blocks_out.append(
+                            f"# ERROR: Batch budget ({_DIR_MAX_BYTES} B) reached before '{item_path}'; fetch remaining paths in a 2nd call."
+                        )
+                        break
+                    blocks_out.append(blk)
+                    cur_bytes += sep_b + blk_b
+                return "\n\n".join(blocks_out)
+
+            pb_reserve = 0
+            brief_enabled = (
+                brief_target is not None
+                and os.environ.get("COMPRESS_CONTEXT_BRIEF", "1").strip() != "0"
+            )
+            if brief_enabled:
+                _d = str(Path(__file__).resolve().parent)
+                if _d not in sys.path:
+                    sys.path.insert(0, _d)
+                import brief_helper
+                if brief_helper.discover_playbook_docs(brief_target, v_root):
+                    pb_reserve = 320
+                else:
+                    brief_enabled = False
+
+            l0_prefix_hdr = "# === L0 Kernel Invariants (mandatory ancestor) ==="
+            l0_split_re = re.compile(r"\n\n(# === (?:skill|library):)")
+            l0_banner = ""
+            if not no_l0_batch:
+                l0_indices = [
+                    idx_i
+                    for idx_i, (ip, io) in enumerate(rendered_items)
+                    if ip.strip().lower().startswith(("skill:", "library:"))
+                    and not io.startswith("ERROR:")
+                    and io.startswith(l0_prefix_hdr)
+                    and l0_split_re.search(io)
+                ]
+                if len(l0_indices) >= 2:
+                    first_out = rendered_items[l0_indices[0]][1]
+                    m_first = l0_split_re.search(first_out)
+                    assert m_first is not None
+                    l0_banner = first_out[: m_first.start()]
+                    for idx_i in l0_indices:
+                        ip, io = rendered_items[idx_i]
+                        m_split = l0_split_re.search(io)
+                        assert m_split is not None
+                        node_part = io[m_split.start() + 2 :]
+                        rendered_items[idx_i] = (ip, node_part)
+
+            # Deduplicate repeated library:<cat>/_policy blocks across batched library items
+            policy_banners: list[str] = []
+            seen_policy_hdrs: set[str] = set()
+            pol_blk_re = re.compile(
+                r"(?:^|\n\n)(# === library:[a-z0-9_-]+/_policy ===\n.*?)(?=\n\n# === |\Z)",
+                re.S,
+            )
+
+            def _dedupe_pol(match: re.Match[str]) -> str:
+                pol_blk = match.group(1)
+                pol_hdr = pol_blk.splitlines()[0]
+                if pol_hdr not in seen_policy_hdrs:
+                    seen_policy_hdrs.add(pol_hdr)
+                    policy_banners.append(pol_blk)
+                return ""
+
+            for idx_i, (ip, io) in enumerate(rendered_items):
+                if not ip.strip().lower().startswith("library:") or io.startswith("ERROR:"):
+                    continue
+                io = pol_blk_re.sub(_dedupe_pol, io).lstrip("\n")
+                low_ip = ip.strip().lower()
+                hdr_candidates = [f"# === {low_ip} ==="]
+                if low_ip == "library:upgrade-skill":
+                    hdr_candidates.append("# === library:upgrade ===")
+                stripped_inner = False
+                for hc in hdr_candidates:
+                    pat_inner = re.compile(rf"(^|\n\n){re.escape(hc)}\n", re.I)
+                    new_io, n_sub = pat_inner.subn(r"\1", io, count=1)
+                    if n_sub:
+                        io = new_io.lstrip("\n")
+                        stripped_inner = True
+                        break
+                if not stripped_inner and "/" not in ip:
+                    io = re.sub(
+                        r"(^|\n\n)# === library:[a-z0-9_-]+/[a-z0-9_-]+ ===\n",
+                        r"\1",
+                        io,
+                        count=1,
+                        flags=re.I,
+                    ).lstrip("\n")
+                rendered_items[idx_i] = (ip, io)
+            for idx_i, (ip, io) in enumerate(rendered_items):
+                if ip.strip().lower().startswith("skill:") and not io.startswith("ERROR:"):
+                    dup_hdr = f"# === {ip.strip().lower()} ===\n"
+                    if io.lower().startswith(dup_hdr):
+                        rendered_items[idx_i] = (ip, io[len(dup_hdr) :])
+
+            banner_parts: list[str] = []
+            if l0_banner:
+                banner_parts.append(l0_banner)
+            banner_parts.extend(policy_banners)
+            top_banner = "\n\n".join(banner_parts)
+            l0_reserve = (len(top_banner.encode("utf-8")) + 2) if top_banner else 0
+            joined = _fit_batch_blocks(
+                rendered_items,
+                max(256, _DIR_MAX_BYTES - pb_reserve - l0_reserve),
+            )
+            if top_banner:
+                joined = f"{top_banner}\n\n{joined}"
+            if brief_enabled and brief_target is not None:
+                _d = str(Path(__file__).resolve().parent)
+                if _d not in sys.path:
+                    sys.path.insert(0, _d)
+                import brief_helper
+                joined = brief_helper.append_auto_playbook_brief(
+                    joined,
+                    path_hint=brief_target,
+                    workspace_root=v_root,
+                    query=v_filter,
+                    budget_cap=_DIR_MAX_BYTES,
+                )
+            return joined
+
+    out_single, _, _ = _compress_single_target(
+        v_file_path,
+        v_section,
+        v_dsv,
+        v_root,
+        v_filter,
+        include_brief=True,
+    )
+    return out_single
 
 
 if __name__ == "__main__":
+    if len(sys.argv) > 1:
+        import argparse
+
+        _val_flags = {"-s", "--section", "-q", "--filter-query", "-w", "--workspace-root", "--impact"}
+        raw_argv, folded_argv, i = sys.argv[1:], [], 0
+        while i < len(raw_argv):
+            tok = raw_argv[i]
+            if (
+                tok in _val_flags
+                and i + 1 < len(raw_argv)
+                and raw_argv[i + 1].startswith("-")
+                and raw_argv[i + 1] not in _val_flags
+                and raw_argv[i + 1] not in ("--no-dsv", "-h", "--help")
+            ):
+                folded_argv.append(f"{tok}={raw_argv[i + 1]}")
+                i += 2
+            else:
+                folded_argv.append(tok)
+                i += 1
+
+        parser = argparse.ArgumentParser(prog="compress_context")
+        parser.add_argument("file_path", nargs="*")
+        parser.add_argument("-s", "--section", default=None)
+        parser.add_argument("-q", "--filter-query", default=None)
+        parser.add_argument("-w", "--workspace-root", default=None)
+        parser.add_argument("--impact", default=None)
+        parser.add_argument("--no-dsv", action="store_true")
+        args = parser.parse_args(folded_argv)
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8")
+        if hasattr(sys.stderr, "reconfigure"):
+            sys.stderr.reconfigure(encoding="utf-8")
+        eff_section = f"--impact:{args.impact}" if args.impact is not None else args.section
+        if not args.file_path:
+            if args.impact is not None:
+                fp_arg: str | list[str] = "."
+            else:
+                parser.error("the following arguments are required: file_path")
+        else:
+            fp_arg = args.file_path[0] if len(args.file_path) == 1 else args.file_path
+        try:
+            res = compress_context(
+                file_path=fp_arg,
+                section=eff_section,
+                dsv_for_flat_lists=not args.no_dsv,
+                workspace_root=args.workspace_root,
+                filter_query=args.filter_query,
+            )
+        except Exception as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+        print(res)
+        has_err = res.startswith(("ERROR:", "# ERROR: Batch budget ")) or bool(
+            re.search(r"(?:^|\n)(?:# === [^\n]+ ===\nERROR:|# ERROR: Batch budget )", res)
+        )
+        sys.exit(1 if has_err else 0)
     mcp.run()

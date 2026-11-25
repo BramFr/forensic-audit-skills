@@ -1,9 +1,31 @@
+# Python bytecode & test artifacts
 __pycache__/
 *.py[cod]
 *$py.class
 .pytest_cache/
+
+# Virtual environments
 .venv/
+venv/
+
+# Local runtime state, caches & databases
+.harness/
 .cache/
+.library_cache/
 *.sqlite3*
-scripts/*
-docs/*
+
+# Local audit/browser artifacts & secrets
+test-artifacts/
+playwright-report/
+test-results/
+*.har
+*.trace
+.env
+.env.*
+!.env.example
+
+# Local-only planning docs, task runner & scratch scripts (kept on disk, excluded from GitHub)
+/Justfile
+/docs/
+/scripts/*
+!/scripts/sync_library.py

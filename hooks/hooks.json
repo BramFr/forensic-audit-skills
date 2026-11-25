@@ -1,0 +1,88 @@
+{
+  "playbook-deep-dive": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python -B hooks/playbook_brief_hook.py --antigravity",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python -B hooks/playbook_brief_hook.py --antigravity",
+        "timeout": 10
+      }
+    ]
+  },
+  "archive-guard": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B hooks/archive_block_hook.py --antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "damage-control-guard": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B hooks/pre_tool_guard_hook.py --antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  },
+  "verification-gate": {
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B hooks/verification_gate_hook.py --pre-tool-use --antigravity",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -B hooks/verification_gate_hook.py --post-tool-use --antigravity",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python -B hooks/verification_gate_hook.py --post-invocation --antigravity",
+        "timeout": 5
+      }
+    ]
+  },
+  "stop-quality-gate": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python -B hooks/stop_quality_hook.py --antigravity",
+        "timeout": 15
+      }
+    ]
+  }
+}
