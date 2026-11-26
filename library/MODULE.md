@@ -7,16 +7,16 @@ status: done
 # library
 
 ## Purpose
-Biedt een gecontroleerde, schone-kamer (`clean-room`) referentiecatalogus van 14 externe domeinvaardigheden verdeeld over 6 categorieën (`visual`, `security`, `browser`, `office-docs`, `ai-ml`, `infra-db-ops`) plus `upgrade-skill`, gepind op commit-SHA in `library/registry.yaml` en in 1-2 stappen ontsloten via `compress_context` (`library-tree`, `library:<cat>`, `library:<cat>/<skill>`, `library:search`, `library:upgrade`) zonder `npx`/`npm`-aanroep tijdens uitvoering.
+Provides a curated clean-room reference catalog of 14 external domain skills across 6 categories (`visual`, `security`, `browser`, `office-docs`, `ai-ml`, `infra-db-ops`) plus `upgrade-skill`, pinned to upstream commit SHAs in `library/registry.yaml` and loaded in 1–2 steps via `compress_context` (`library-tree`, `library:<cat>`, `library:<cat>/<skill>`, `library:search`, `library:upgrade`) without running `npx`/`npm` at runtime.
 
 ## Boundaries
-- **Does**: Houdt compacte categorie-indexen (`<= 2.500 B`), categorie-policies (`<= 800 B`), schone-kamer skill-bladen (`<= 2.650 B`) en een machine-leesbare `library/registry.yaml` bij buiten `skills/**` zodat `skills/**` onder `80 KB` en op `0` `INV-03`-treffers blijft.
-- **Does NOT do**: Voert geen `npx`/`npm` of ongescreende upstream-code uit, bevat geen gekopieerde `CC-BY-SA-4.0`-proza en staat geen `POISON_RE`-patronen toe.
-- **May depend on**: `mcp/context-compressor` (voor `library-tree` / `library:<target>` resolutie) en `scripts/sync_library.py` (stdlib beheer & validatie).
+- **Does**: Maintains compact category indexes (`<= 2,500 B`), category policies (`<= 800 B`), clean-room skill leaves (`<= 2,650 B`), and machine-readable `library/registry.yaml` outside `skills/**` so `skills/**` stays under `80 KB` and at `0` `INV-03` hits.
+- **Does NOT do**: Runs no `npx`/`npm` or unscreened upstream code, contains no copied `CC-BY-SA-4.0` prose, and disallows `POISON_RE` patterns.
+- **May depend on**: `mcp/context-compressor` (for `library-tree` / `library:<target>` resolution) and `scripts/sync_library.py` (stdlib management and validation).
 
 ## Interfaces
-- `library/index.md` (`library-tree`, `<= 1.200 B`): `#schema:category|gate|skills|sub_index|trigger_when`
-- `library/registry.yaml`: 14 gepinde skill-records (`id`, `category`, `repo`, `branch`, `pinned_sha`, `spdx`, `type`, `gate`, `leaf_path`, `upstream_paths`) + `upgrade_skill`
+- `library/index.md` (`library-tree`, `<= 1,200 B`): `#schema:category|gate|skills|sub_index|trigger_when`
+- `library/registry.yaml`: 14 pinned skill records (`id`, `category`, `repo`, `branch`, `pinned_sha`, `spdx`, `type`, `gate`, `leaf_path`, `upstream_paths`) + `upgrade_skill`
 - `library/<cat>/{_policy.md,index.md,<skill>.md}` (`library:<cat>` / `library:<cat>/<skill>` / `library:<skill>`)
 - `library/upgrade-skill.md` (`library:upgrade`)
 

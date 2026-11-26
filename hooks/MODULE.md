@@ -1,5 +1,5 @@
 ---
-summary: 3-harness lifecycle hooks (SessionStart, Pre/PostToolUse, PostInvocation, SubagentStop, Stop gate).
+summary: 3-harness lifecycle hooks (SessionStart, Pre/PostToolUse, PostInvocation, Stop, SubagentStop).
 keywords: [hooks, verification-gate, pretooluse, stop-hook, tdd-guard]
 depends_on: []
 status: done
@@ -7,25 +7,25 @@ status: done
 # hooks
 
 ## Purpose
-Levert snelle lifecycle hooks voor Antigravity (`--antigravity` / `toolCall`), Copilot (`--copilot` / `toolArgs`) en Claude (`--claude`), geregistreerd in `hooks/hooks.json` en gesynchroniseerd naar `~/.copilot/hooks/` en `~/.gemini/config/`:
-- `_hook_shared.py`: gedeelde payload-, harness-, shell-unwrapping- en project-scoped `.harness/state/`-ledgerhelpers (zorgt automatisch voor `.harness/.gitignore = "*\n"` en depth-6 submap-detectie; `14400s` TTL).
-- `playbook_brief_hook.py` (`SessionStart`/`sessionStart`, `PreInvocation`): injecteert per-sessie een gededupliceerde `PLAYBOOK_BRIEF_PTR` / brief via `docs_tool.py brief --hook` (`injectSteps` of Copilot `additionalContext`).
-- `archive_block_hook.py` (`PreToolUse`/`preToolUse`): hergebruikt `_hook_shared.py` en blokkeert toegang tot verouderde `docs/archive/`-paden uitsluitend via expliciete padvelden (`extract_path_strings`) en shell-commando's (`extract_shell_commands`), nooit via prose/prompt/content-velden (`query`, `prompt`, `Content`, `Replacement`).
-- `pre_tool_guard_hook.py` (`PreToolUse`/`preToolUse`, `<10 ms`): hergebruikt `_hook_shared.py` en blokkeert destructieve shell-commando's, pad-toegang tot geheime bestanden (`.env`, `.ssh/id_*`, `.aws/credentials`, `*.pem`, `*.key`; behalve `.env.example/.template/.sample`) en opt-in testmutaties (`FORENSIC_TDD_GUARD=1` / `.tdd-guard`).
-- `verification_gate_hook.py` (`PreToolUse`, `PostToolUse`, `PostInvocation`, `SubagentStop`): blokkeert ingebouwde `WebSearch` bij actieve `web-search` MCP; slaat first-seen `State 0` + `corrupt_files`/`unjudged_edits` op in `<project_root>/.harness/state/` (`14400s` TTL; slaat `.harness/`-paden over); valideert `.py` (`ast`), `.json`, `.toml` (`tomllib`), `.xml` (`ElementTree`), `.yaml`/`.yml` (`PyYAML` `_NoDupSafeLoader` + `_diff_yaml_nodes` tree-diff voor parent-key/sibling-reparenting met graceful fallback) en `.md` frontmatter, plus optionele PATH-linters (`ruff`, `yamllint`); meldt fouten via Copilot `additionalContext`, Claude `block` of Antigravity `PostInvocation` `injectSteps`; blokkeert `git commit`/`push` en `gh pr create/merge/ready` totdat `blind-mcp-judge` `PASS` (`SubagentStop`/`--mark-judged`) de ledger wist.
-- `stop_quality_hook.py` (`Stop`/`agentStop`): hergebruikt `_hook_shared.py`, draait `docs_tool check` (indien `docs/index.md` aanwezig is) en optioneel `sync_harness_rules --check` (indien aanwezig), `ast.parse` + gerichte `pytest` op gewijzigde `.py`, en controleert `.harness/state/` verificatie-ledgers (ook in non-git mappen); laat `fullyIdle: False` en `stop_hook_active` door (`allow`/`{}`), en cap-beperkt retries in `.harness/state/stop_retry_<hash>.json` (`1800s` TTL; zelf-cap 1 blok/digest).
+Provides fast lifecycle hooks for Claude Code (`--claude`, plugin manifest in `hooks/claude-hooks.json`), Antigravity (`--antigravity`, manifest in `hooks/antigravity-hooks.json`), and GitHub Copilot CLI (`--copilot`):
+- `_hook_shared.py`: shared payload normalization, harness detection, shell-unwrapping, and project-scoped `.harness/state/` ledger helpers (automatically maintains `.harness/.gitignore = "*\n"` and depth-6 directory walk; `14400s` TTL).
+- `playbook_brief_hook.py` (`SessionStart`/`sessionStart`, `PreInvocation`): injects a deduplicated per-session brief via `docs_tool.py brief --hook` (`injectSteps` for Antigravity, `additionalContext` for Copilot, `hookSpecificOutput` for Claude Code).
+- `archive_block_hook.py` (`PreToolUse`/`preToolUse`): reuses `_hook_shared.py` to block access to stale `docs/archive/` paths via explicit path fields (`extract_path_strings`) and shell commands (`extract_shell_commands`), never prose/prompt/content fields (`query`, `prompt`, `Content`, `Replacement`).
+- `pre_tool_guard_hook.py` (`PreToolUse`/`preToolUse`, `<10 ms`): reuses `_hook_shared.py` to block destructive shell commands, secret path reads/writes (`.env`, `.ssh/id_*`, `.aws/credentials`, `*.pem`, `*.key`; allowing `.env.example/.template/.sample`), and opt-in TDD test mutations (`FORENSIC_TDD_GUARD=1` / `.tdd-guard`).
+- `verification_gate_hook.py` (`PreToolUse`, `PostToolUse`, `PostInvocation`, `SubagentStop`): blocks built-in `WebSearch` when `web-search` MCP is configured; captures first-seen `State 0` + `corrupt_files`/`unjudged_edits` in `<project_root>/.harness/state/` (`14400s` TTL; skips `.harness/` paths); validates `.py` (`ast`), `.json`, `.toml` (`tomllib`), `.xml` (`ElementTree`), `.yaml`/`.yml` (`PyYAML` `_NoDupSafeLoader` + `_diff_yaml_nodes` tree diff with graceful stdlib fallback), and `.md` frontmatter, plus optional `PATH` linters (`ruff`, `yamllint`); reports errors via Copilot `additionalContext`, Claude `block`, or Antigravity `PostInvocation` `injectSteps`; and blocks `git commit`/`push` and `gh pr create/merge/ready` until `blind-mcp-judge` `PASS` (`SubagentStop`/`--mark-judged`) clears the ledger.
+- `stop_quality_hook.py` (`Stop`/`agentStop`): reuses `_hook_shared.py`, runs `docs_tool check` (when `docs/index.md` exists), optional rule-sync check (when present locally), `ast.parse` + targeted `pytest` on changed `.py` files, and checks `.harness/state/` verification ledgers (even in non-git directories); skips when `fullyIdle: False` or `stop_hook_active`, and caps retries in `.harness/state/stop_retry_<hash>.json` (`1800s` TTL; 1 block per failure digest).
 
 ## Boundaries
-- **Does**: Faalt veilig open (`{}` of `{"decision": "allow"}` + exit `0`) bij lege/ongeldige `stdin`; bewaart verificatie-ledgers, State-0 snapshots en stop-retry caches project-scoped in `<project_root>/.harness/state/` met `.harness/.gitignore` = `"*\n"`; `archive_block_hook.py`, `pre_tool_guard_hook.py` en `verification_gate_hook.py` scannen bij tool-payloads uitsluitend expliciete pad- en shell-velden en nooit `Content`/`Replacement`/`query`-tekst.
-- **Does NOT do**: Voert geen netwerkcalls uit, wijzigt nooit `docs/` of projectbestanden buiten `.harness/` zelfstandig, en vervangt geen OS-container/VM-sandbox.
-- **May depend on**: Python stdlib (`ast`, `hashlib`, `json`, `os`, `pathlib`, `posixpath`, `re`, `shlex`, `shutil`, `subprocess`, `sys`, `time`, `tomllib`, `xml.etree.ElementTree`), `skills/docs-first-planner/scripts/docs_tool.py`, optioneel lokaal `scripts/sync_harness_rules.py` (wanneer aanwezig), plus `PyYAML` (`yaml.SafeLoader`, met `.venv`-detectie en stdlib YAML-terugval) en optioneel `ruff` / `yamllint` op `PATH`. **Must not depend on**: `fastmcp`, `pydantic`, `curl_cffi`, `playwright`.
+- **Does**: Fails safe/open (`{}` or `{"decision": "allow"}` + exit `0`) on empty/invalid `stdin`; stores verification ledgers, `State 0` snapshots, and stop-retry caches project-scoped in `<project_root>/.harness/state/` with `.harness/.gitignore = "*\n"`; `archive_block_hook.py`, `pre_tool_guard_hook.py`, and `verification_gate_hook.py` inspect only explicit path and shell fields and never `Content`/`Replacement`/`query` prose.
+- **Does NOT do**: Performs no network calls, never edits `docs/` or project files outside `.harness/` on its own, and does not replace OS-container/VM sandboxing.
+- **May depend on**: Python stdlib (`ast`, `hashlib`, `json`, `os`, `pathlib`, `posixpath`, `re`, `shlex`, `shutil`, `subprocess`, `sys`, `time`, `tomllib`, `xml.etree.ElementTree`), `skills/docs-first-planner/scripts/docs_tool.py`, optional local `scripts/sync_harness_rules.py`, plus `PyYAML` (`yaml.SafeLoader`, with `.venv` probing and stdlib YAML fallback) and optional `ruff` / `yamllint` on `PATH`. **Must not depend on**: `fastmcp`, `pydantic`, `curl_cffi`, `playwright`.
 
 ## Interfaces
 ```text
 stdin JSON -> hooks/{playbook_brief_hook,archive_block_hook,pre_tool_guard_hook,verification_gate_hook,stop_quality_hook}.py [--antigravity|--copilot|--claude]
 Antigravity: {"decision":"allow"|"deny"|"continue"} | PostInvocation {"injectSteps":[...],"terminationBehavior":"force_continue"} (rc 0)
 Copilot:     {} | {"permissionDecision":"deny",...} | PostToolUse {"additionalContext":...} | agentStop {"decision":"block",...} | subagentStop (rc 0)
-Claude:      {} + rc 0 on allow | PostToolUse {"decision":"block",...} (rc 0) | stderr + rc 2 on PreToolUse/Stop block
+Claude:      {} + rc 0 on allow | SessionStart {"hookSpecificOutput":...} | PostToolUse {"decision":"block",...} (rc 0) | stderr + rc 2 on PreToolUse/Stop block
 ```
 
 ## Checks

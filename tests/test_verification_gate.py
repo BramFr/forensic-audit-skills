@@ -124,6 +124,18 @@ def test_ac2_web_mcp_gate_3harness_and_automatic_fallback(tmp_path: Path) -> Non
         r_ok = _run_hook(VERIF_HOOK, ok_pl, cwd=ws, env=env)
         assert r_ok.returncode == 0 and json.loads(r_ok.stdout) == {}
 
+    # 5. ~/.claude.json alone also enables the Claude built-in WebSearch gate
+    claude_only_home = tmp_path / "home_claude_only"
+    claude_only_home.mkdir()
+    (claude_only_home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"web-search": {"command": "uv"}}}), encoding="utf-8"
+    )
+    env_cl_only = _isolated_env(tmp_path, home_dir=claude_only_home)
+    r_cl_only = _run_hook(
+        VERIF_HOOK, {"tool_name": "WebSearch", "cwd": str(ws)}, args=["--claude"], cwd=ws, env=env_cl_only
+    )
+    assert r_cl_only.returncode == 2 and "web-search" in r_cl_only.stderr
+
 
 def test_ac2_copilot_stringified_tool_args_across_pre_hooks(tmp_path: Path) -> None:
     ws = tmp_path / "cp_ws"
@@ -824,9 +836,32 @@ def test_ac3_copilot_agent_allowlist_and_nongit_stop_ledger(tmp_path: Path) -> N
     )
     assert r_after.returncode == 0 and json.loads(r_after.stdout) == {}
 
-    # Also check playbook_brief_hook --copilot returns valid JSON ({} or additionalContext)
+    # Also check playbook_brief_hook --copilot and --claude return valid JSON ({} or harness-specific context)
     r_pb = _run_hook(BRIEF_HOOK, {"hookEventName": "sessionStart", "cwd": str(ws)}, args=["--copilot"], cwd=ws, env=env)
     assert r_pb.returncode == 0 and isinstance(json.loads(r_pb.stdout), dict)
+    r_pb_cl_empty = _run_hook(BRIEF_HOOK, {"session_id": "s-cl-empty", "cwd": str(ws)}, args=["--claude"], cwd=ws, env=env)
+    assert r_pb_cl_empty.returncode == 0 and json.loads(r_pb_cl_empty.stdout) == {}
+
+    # With a matching playbook, --claude emits hookSpecificOutput.SessionStart.additionalContext
+    pb_dir = ws / "docs" / "playbook"
+    pb_dir.mkdir(parents=True, exist_ok=True)
+    (ws / "docs" / "index.md").write_text("---\ntitle: Index\n---\n# Index\n", encoding="utf-8")
+    (pb_dir / "01-demo.md").write_text(
+        "---\nid: playbook/01\ntitle: Demo PB\ncategory: playbook\nstatus: done\nsummary: Demo brief\ntags: [demo]\n---\n"
+        "## Decision rules\n- **When** demo runs **-> verify** state.\n",
+        encoding="utf-8",
+    )
+    r_pb_cl = _run_hook(
+        BRIEF_HOOK,
+        {"session_id": "s-cl-hit", "cwd": str(ws), "initial_prompt": "demo"},
+        args=["--claude"],
+        cwd=ws,
+        env=env,
+    )
+    assert r_pb_cl.returncode == 0
+    cl_out = json.loads(r_pb_cl.stdout)
+    assert cl_out["hookSpecificOutput"]["hookEventName"] == "SessionStart"
+    assert "PLAYBOOK MANIFEST:" in cl_out["hookSpecificOutput"]["additionalContext"]
 
 
 @pytest.mark.skipif(not SYNC_SCRIPT.is_file(), reason="local-only scripts/sync_harness_rules.py not present")

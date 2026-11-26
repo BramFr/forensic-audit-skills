@@ -106,6 +106,7 @@ def _has_web_search_mcp(cwd: Path) -> bool:
         cands.append(Path(cp_home).expanduser() / "mcp-config.json")
     home = Path.home()
     cands.extend([
+        home / ".claude.json",
         home / ".copilot" / "mcp-config.json",
         home / ".gemini" / "config" / "mcp_config.json",
         home / ".gemini" / "antigravity-cli" / "mcp_config.json",

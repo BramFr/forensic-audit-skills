@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dual-harness fast Stop quality gate: checks docs_tool check, sync_harness_rules --check, and changed Python syntax/tests."""
+"""3-harness fast Stop quality gate: checks docs_tool check, sync_harness_rules --check, and changed Python syntax/tests."""
 from __future__ import annotations
 
 import ast

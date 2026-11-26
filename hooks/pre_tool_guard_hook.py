@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dual-harness static PreToolUse hook guarding against destructive shell commands, secret paths, and opt-in TDD test edits (<10 ms)."""
+"""3-harness static PreToolUse hook guarding against destructive shell commands, secret paths, and opt-in TDD test edits (<10 ms)."""
 from __future__ import annotations
 
 import json

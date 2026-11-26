@@ -17,7 +17,7 @@ Standalone zero-trust research, planning, architecture, and verification rules (
 
 ## Progressive Skill-Tree & Tool Routing
 
-Load detailed rules on demand via `compress_context` (`mcp/context-compressor`, canonical `file_path=[...]` up to 10 paths/call, `<= 10.240 B`):
+Load detailed rules on demand via `compress_context` (`mcp/context-compressor`, canonical `file_path=[...]` up to 10 paths/call, `<= 10,240 B`):
 - `file_path="skill-tree"` -> compact manifest; `skill:<node>` (pass `section="--no-l0"` on root calls where `L0` is pinned; omit on isolated subagents so `L0` bundles).
 - Planner/FP: `skill:planner/{core,persist}`, `skill:fp/{intake,dimensions,grill,gates,execute}`, `skill:evidence/self-learning`, `skill:execution/shared` (only when `Visual_Deliverable = true`, load conditional visual nodes via `docs-first-planner`).
 - Audits: `skill:audit/{brief,principles,loop,report}`, `skill:sec/{scope,loop,report}`, `skill:site/{crawl,loop,handover}`.

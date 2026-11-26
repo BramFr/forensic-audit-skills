@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Cross-platform lifecycle hook wrapper for Antigravity and Copilot hooks."""
+"""Cross-platform lifecycle hook wrapper for 3-harness hooks (Antigravity, Copilot, and Claude Code)."""
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -28,6 +29,12 @@ def _is_copilot_session(raw_stdin: str, argv: list[str]) -> bool:
     return isinstance(data, dict) and str(data.get("hookEventName") or "") == "sessionStart"
 
 
+def _is_claude_session(argv: list[str]) -> bool:
+    if "--antigravity" in argv or "--copilot" in argv:
+        return False
+    return "--claude" in argv or bool(os.environ.get("CLAUDE_PROJECT_DIR") or os.environ.get("CLAUDE_CODE"))
+
+
 def main() -> None:
     try:
         raw_stdin = sys.stdin.read()
@@ -37,13 +44,15 @@ def main() -> None:
     if tool is None:
         print("{}")
         return
-    is_copilot = _is_copilot_session(raw_stdin, sys.argv[1:])
+    argv = sys.argv[1:]
+    is_copilot = _is_copilot_session(raw_stdin, argv)
+    is_claude = not is_copilot and _is_claude_session(argv)
     forwarded_stdin = raw_stdin
     try:
         parsed_in = json.loads(raw_stdin) if raw_stdin.strip() else None
     except Exception:
         parsed_in = None
-    if isinstance(parsed_in, dict) and (is_copilot or any(k in parsed_in for k in ("sessionId", "session_id", "initialPrompt", "initial_prompt"))):
+    if isinstance(parsed_in, dict) and (is_copilot or is_claude or any(k in parsed_in for k in ("sessionId", "session_id", "initialPrompt", "initial_prompt"))):
         norm = dict(parsed_in)
         sid = norm.get("sessionId") or norm.get("session_id")
         if "conversationId" not in norm and sid:
@@ -70,7 +79,7 @@ def main() -> None:
     if not out_txt:
         print("{}")
         return
-    if not is_copilot:
+    if not is_copilot and not is_claude:
         print(out_txt)
         return
     try:
@@ -96,7 +105,16 @@ def main() -> None:
     if not msgs:
         print("{}")
         return
-    print(json.dumps({"additionalContext": "\n".join(msgs)}, ensure_ascii=False))
+    context = "\n".join(msgs)
+    if is_claude:
+        print(json.dumps({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": context,
+            }
+        }, ensure_ascii=False))
+        return
+    print(json.dumps({"additionalContext": context}, ensure_ascii=False))
 
 
 if __name__ == "__main__":

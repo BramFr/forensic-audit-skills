@@ -744,9 +744,13 @@ def test_pretooluse_archive_block_hook_dual_harness(tmp_path: Path):
         assert r_safe.returncode == 0
         assert json.loads(r_safe.stdout) == {}
 
-    # Every command script in hooks/hooks.json must resolve from the same repo/plugin root cwd
+    # Every command script in hooks/antigravity-hooks.json and hooks/claude-hooks.json must resolve from the same repo/plugin root cwd
     repo_root = Path(__file__).resolve().parents[3]
-    hooks_cfg = json.loads((repo_root / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    assert not (repo_root / "hooks" / "hooks.json").exists(), "hooks/hooks.json must not exist (collides with gemini-extension.json)"
+    plugin_cfg = json.loads((repo_root / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+    assert plugin_cfg.get("hooks") == "./hooks/claude-hooks.json"
+
+    hooks_cfg = json.loads((repo_root / "hooks" / "antigravity-hooks.json").read_text(encoding="utf-8"))
     cmds = [
         entry["command"]
         for group in hooks_cfg.values()
@@ -762,6 +766,24 @@ def test_pretooluse_archive_block_hook_dual_harness(tmp_path: Path):
         parts = cmd.split()
         script_rel = next((p for p in parts if p.endswith(".py")), None)
         assert script_rel is not None and (repo_root / script_rel).is_file(), f"Missing hook script from root cwd: {cmd}"
+
+    # Claude Code plugin hooks/claude-hooks.json must wrap events under top-level "hooks" with quoted ${CLAUDE_PLUGIN_ROOT} paths
+    claude_cfg = json.loads((repo_root / "hooks" / "claude-hooks.json").read_text(encoding="utf-8"))
+    assert set(claude_cfg.keys()) == {"hooks"}
+    claude_events = claude_cfg["hooks"]
+    assert {"SessionStart", "PreToolUse", "PostToolUse", "Stop", "SubagentStop"} <= set(claude_events.keys())
+    claude_cmds = [
+        entry["command"]
+        for groups in claude_events.values()
+        for grp in groups
+        for entry in grp.get("hooks", [])
+        if isinstance(entry, dict) and "command" in entry
+    ]
+    assert len(claude_cmds) >= 5
+    for cmd in claude_cmds:
+        assert '"${CLAUDE_PLUGIN_ROOT}/hooks/' in cmd and "--claude" in cmd
+        script_rel = cmd.split("${CLAUDE_PLUGIN_ROOT}/", 1)[1].split('"', 1)[0]
+        assert (repo_root / script_rel).is_file(), f"Missing Claude plugin hook script: {cmd}"
 
 
 def test_feature47_hook_pointer_dedupe_and_legacy_list_compat(tmp_path: Path, monkeypatch):
@@ -858,7 +880,7 @@ def test_feature47_hook_pointer_dedupe_and_legacy_list_compat(tmp_path: Path, mo
 
 
 def test_feature47_stop_quality_hook_dual_harness_pass_block_and_loop_guard(tmp_path: Path):
-    """feature/47: hooks/stop_quality_hook.py is registered in hooks.json, passes clean projects, blocks on check failure (Antigravity continue JSON rc=0; Claude rc=2+stderr), and exits cleanly on stop_hook_active or bad stdin."""
+    """feature/47: hooks/stop_quality_hook.py is registered in antigravity-hooks.json, passes clean projects, blocks on check failure (Antigravity continue JSON rc=0; Claude rc=2+stderr), and exits cleanly on stop_hook_active or bad stdin."""
     import json
     import os
 
@@ -866,8 +888,8 @@ def test_feature47_stop_quality_hook_dual_harness_pass_block_and_loop_guard(tmp_
     stop_hook = repo_root / "hooks" / "stop_quality_hook.py"
     assert stop_hook.is_file()
 
-    # 1. hooks/hooks.json registers flat handler arrays on SessionStart, PreInvocation, and Stop (timeout 15), and matcher+hooks wrapper ONLY on PreToolUse
-    hooks_cfg = json.loads((repo_root / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    # 1. hooks/antigravity-hooks.json registers flat handler arrays on SessionStart, PreInvocation, and Stop (timeout 15), and matcher+hooks wrapper ONLY on PreToolUse
+    hooks_cfg = json.loads((repo_root / "hooks" / "antigravity-hooks.json").read_text(encoding="utf-8"))
     for ev_key, expected_cmd in (
         ("SessionStart", "hooks/playbook_brief_hook.py"),
         ("PreInvocation", "hooks/playbook_brief_hook.py"),
@@ -965,8 +987,8 @@ def test_feature50_pre_tool_guard_hook_dual_harness_secrets_and_tdd(tmp_path: Pa
     guard_hook = repo_root / "hooks" / "pre_tool_guard_hook.py"
     assert guard_hook.is_file()
 
-    # Registered in hooks.json under PreToolUse while preserving stop timeout=15
-    hooks_cfg = json.loads((repo_root / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+    # Registered in antigravity-hooks.json under PreToolUse while preserving stop timeout=15
+    hooks_cfg = json.loads((repo_root / "hooks" / "antigravity-hooks.json").read_text(encoding="utf-8"))
     dmg_entries = hooks_cfg.get("damage-control-guard", {}).get("PreToolUse", [])
     assert dmg_entries and any(
         "hooks/pre_tool_guard_hook.py" in h.get("command", "")

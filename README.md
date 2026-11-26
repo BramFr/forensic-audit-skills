@@ -116,7 +116,7 @@ Non-trivial execution runs in two waves (`max 3` subagents) with strict role sep
 
 ### 3. Deterministic Lifecycle Hooks (`hooks/`)
 
-Cross-harness lifecycle hooks supporting **Antigravity** (`--antigravity`, registered in [`hooks/hooks.json`](hooks/hooks.json)), **GitHub Copilot CLI** (`--copilot`), and **Claude Code** (`--claude`), with shared payload/ledger helpers in [`hooks/_hook_shared.py`](hooks/_hook_shared.py) and documented in [`hooks/MODULE.md`](hooks/MODULE.md):
+Cross-harness lifecycle hooks supporting **Antigravity** (`--antigravity`, [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json)), **GitHub Copilot CLI** (`--copilot`), and **Claude Code** (`--claude`, [`hooks/claude-hooks.json`](hooks/claude-hooks.json)), with shared payload/ledger helpers in [`hooks/_hook_shared.py`](hooks/_hook_shared.py) and documented in [`hooks/MODULE.md`](hooks/MODULE.md):
 
 | Hook | Lifecycle Event | Deterministic Guarantee |
 |---|---|---|

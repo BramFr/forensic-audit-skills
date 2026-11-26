@@ -25,23 +25,23 @@ Every invocation with CLI arguments runs without importing `fastmcp`, `pydantic`
 
 ```bash
 # Search and auto-open top primary source in 1 call
-py -3.13 mcp/web-search/server.py "IETF RFC 9110 caching" -o 1
+python mcp/web-search/server.py "IETF RFC 9110 caching" -o 1
 
 # Keyword-filtered page read (full filtered view, no outline)
-py -3.13 mcp/web-search/server.py "https://www.rfc-editor.org/rfc/rfc9110.html" --no-outline -q "error condition"
+python mcp/web-search/server.py "https://www.rfc-editor.org/rfc/rfc9110.html" --no-outline -q "error condition"
 
 # Outline-first -> fetch section u1#2 (or include ``` fenced code blocks via --code)
-py -3.13 mcp/web-search/server.py "https://docs.python.org/3/library/argparse.html"
-py -3.13 mcp/web-search/server.py "https://docs.python.org/3/library/argparse.html" -s "u1#2" --code
+python mcp/web-search/server.py "https://docs.python.org/3/library/argparse.html"
+python mcp/web-search/server.py "https://docs.python.org/3/library/argparse.html" -s "u1#2" --code
 ```
 
-## Built-in Lossless Token Optimizations (`feature/07`–`feature/20` & `bugs/04`)
+## Built-in Lossless Token Optimizations
 
-1. **1-Turn `auto_open_top` / `open:` Primary-Source Opening (`feature/19`)**: Ranks search results by primary-authority tier (`rfc-editor.org`, `ietf.org`, `iso.org`, `nist.gov`, `w3.org`, `owasp.org`, `.gov`, `.edu`, official docs) and opens the top $N$ primary sources inside the same tool call (`🔎 SOURCED` in 1 turn instead of 2).
-2. **`<= 9,500 B` Batch Slack-Redistributed Budget (`feature/19`)**: Supports up to 10 queries/URLs per batch (`queries_or_urls=[...]`), redistributing unused byte slack from smaller items to larger primary sources and truncating only on clean paragraph boundaries (`\n\n`) (`46,695 B -> 9,275 B <= 9,500 B`, **-80.1% bytes**, `0` `>10,240 B` temp-file offloads).
-3. **Persistent SQLite WAL + RFC 3986 + RFC 9111 `ETag` Cache (`feature/19`)**: Stores parsed pages in SQLite (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`) keyed by RFC 3986 §6 normalized URIs and revalidates expired entries via `If-None-Match` / `If-Modified-Since` (`HTTP 304 Not Modified`, **100% network elimination on warm hits**).
-4. **Session-Delta Block Re-Slicing (`feature/19`)**: Tracks SHA-256 block hashes per normalized URL within a session so a 2nd visit with a new `filter_query` omits the already-shown `## Page Headings Index` and previously returned blocks (**-11.4% bytes** on 2nd view).
-5. **Compact Tool Schema `<= 3.1 KB` & `output_schema=None` (`feature/18`, `feature/20`)**: Registers `@mcp.tool(output_schema=None)` and keeps `search_website.json` at `3,051 B <= 3,100 B` (**-26.0%** vs. `4,124 B`) while preserving all `AliasChoices` and mandatory `./docs/index.md` `## Search keywords` rules.
+1. **1-Turn `auto_open_top` / `open:` Primary-Source Opening**: Ranks search results by primary-authority tier (`rfc-editor.org`, `ietf.org`, `iso.org`, `nist.gov`, `w3.org`, `owasp.org`, `.gov`, `.edu`, official docs) and opens the top $N$ primary sources inside the same tool call (`🔎 SOURCED` in 1 turn instead of 2).
+2. **`<= 9,500 B` Batch Slack-Redistributed Budget**: Supports up to 10 queries/URLs per batch (`queries_or_urls=[...]`), redistributing unused byte slack from smaller items to larger primary sources and truncating only on clean paragraph boundaries (`\n\n`) (`<= 9,500 B`, `0` `> 10,240 B` temp-file offloads).
+3. **Persistent SQLite WAL + RFC 3986 + RFC 9111 `ETag` Cache**: Stores parsed pages in SQLite (`PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;`) keyed by RFC 3986 §6 normalized URIs and revalidates expired entries via `If-None-Match` / `If-Modified-Since` (`HTTP 304 Not Modified`).
+4. **Session-Delta Block Re-Slicing**: Tracks SHA-256 block hashes per normalized URL within a session so a 2nd visit with a new `filter_query` omits the already-shown `## Page Headings Index` and previously returned blocks.
+5. **Compact Tool Schema `<= 3.1 KB` & `output_schema=None`**: Registers `@mcp.tool(output_schema=None)` and keeps `search_website.json` at `3,072 B <= 3,100 B` while preserving all `AliasChoices` and mandatory `./docs/index.md` `## Search keywords` rules.
 6. **Filtered Page Scoping (`filter_query`)**: When `filter_query` matches blocks on a page, returns only `## Page Headings Index` + `## Filtered Matches` without re-appending the full unfiltered page underneath (**-72.5% tokens**).
 7. **Positional Pipe-DSV (`#schema:`)**: Formats DuckDuckGo results (`#schema:idx|title|url|snippet`, **-24.2% tokens**) and extracted catalog/listing items (`#schema:title|price|url|details`).
 8. **Pure Readable Text with Visible `<pre>` Code Preserved**: Strips `<script>`, `<style>`, `<svg>`, `<noscript>`, inline `[text](https://...)` URL targets, Sphinx `[#]`/`[¶]` permalinks, and Markdown formatting wrappers (`**`, ```` ``` ````) while preserving 100% of prose, tables, inline `<code>` values, and visible `<pre>` code blocks as plain text (**-22.4% to -64.7% tokens**; pass `include_code=True` if fenced ```` ``` ```` wrappers are desired).

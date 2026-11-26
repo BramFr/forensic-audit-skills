@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dual-harness static PreToolUse hook blocking path/shell access to docs/archive/ (<5 ms, zero YAML/file I/O)."""
+"""3-harness static PreToolUse hook blocking path/shell access to docs/archive/ (<5 ms, zero YAML/file I/O)."""
 from __future__ import annotations
 
 import json
