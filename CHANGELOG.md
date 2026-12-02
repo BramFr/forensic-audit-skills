@@ -2,6 +2,14 @@
 
 All notable changes to **Forensic Audit Skills** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`mcp/web-search`:** DuckDuckGo now answers HTTP 202 bot challenges (and the `ddgs` backends are rate-limited/blocked), so search returned nothing. Added a direct Bing HTML fallback tier (`_search_bing_fallback`, decodes `/ck/a` click links); errors from all tiers are reported.
+
+### Changed
+- **`mcp/web-search`:** search cascade order is now `ddgs` (primary) -> Bing HTML (`curl_cffi`) -> DuckDuckGo html (last resort), so a host network that cannot reach the DDG web IP no longer waits on the html endpoint first. Unit tests stay offline via an autouse fixture that disables the ddgs/Bing tiers unless a test overrides them.
+
 ## [1.0.0] - 2026-11-25
 
 First complete release consolidating the core skills, progressive Skill-Tree, clean-room skill library, 3-harness lifecycle hooks, isolated subagents, and Dual-Channel MCP servers.

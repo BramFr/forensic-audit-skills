@@ -327,7 +327,7 @@ _IMMUTABLE_STD_DOMAINS = (
 
 
 _D_QUERY_OR_URL = (
-    "Search query (4-6 core terms; 1-step relax on 0 hits; exact RFC 3986 host), 'open: <query>', http(s) URL, 'https://... <keywords>', or ' || '-items. Check ./docs/web_evidence/ & ./docs/reference/ + '## Search keywords' in ./docs/index.md first."
+    "Search query (4-6 core English terms; 1-step relax on 0 hits; exact RFC 3986 host), 'open: <query>', http(s) URL, 'https://... <keywords>', or ' || '-items. Check ./docs/web_evidence/ & ./docs/reference/ + '## Search keywords' in ./docs/index.md first."
 )
 
 _D_FILTER_QUERY = (
@@ -953,6 +953,74 @@ def _parse_ddg_html(
         if len(results) >= max_results:
             break
     return results
+
+
+def _decode_bing_href(raw_href: str) -> str:
+    """Resolve Bing /ck/a click-tracking links (u=a1<base64url>) to the target URL."""
+    parsed = urlparse(raw_href)
+    host = (parsed.hostname or "").lower()
+    if (host == "bing.com" or host.endswith(".bing.com")) and parsed.path.startswith("/ck/"):
+        token = (parse_qs(parsed.query).get("u") or [""])[0]
+        if token.startswith("a1"):
+            import base64
+
+            payload = token[2:]
+            payload += "=" * (-len(payload) % 4)
+            with contextlib.suppress(Exception):
+                decoded = base64.urlsafe_b64decode(payload).decode("utf-8")
+                if urlparse(decoded).scheme in {"http", "https"}:
+                    return _clean_tracking_url(decoded)
+        return ""
+    return _clean_tracking_url(raw_href)
+
+
+def _parse_bing_html(
+    html_text: str, max_results: int = 10
+) -> list[dict[str, Any]]:
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
+    tree = lxml_html.fromstring(html_text)
+    results: list[dict[str, Any]] = []
+    for li in tree.xpath('//li[contains(@class, "b_algo")]'):
+        link = li.xpath(".//h2/a")
+        if not link:
+            continue
+        href = _decode_bing_href((link[0].get("href") or "").strip())
+        if not href or _is_ad_url(href):
+            continue
+        snippet = li.xpath('.//div[contains(@class, "b_caption")]//p')
+        results.append(
+            {
+                "title": _clean_ddgs_snippet(
+                    " ".join(link[0].text_content().split()), max_bytes=160
+                ),
+                "href": href,
+                "body": _clean_ddgs_snippet(
+                    " ".join(snippet[0].text_content().split()) if snippet else "",
+                    max_bytes=380,
+                ),
+            }
+        )
+        if len(results) >= max_results:
+            break
+    return results
+
+
+def _search_bing_fallback(
+    query: str, max_results: int = 10
+) -> list[dict[str, Any]]:
+    """Tier 2 fallback: direct Bing HTML via curl_cffi (independent of DDG bot checks)."""
+    if "_SCRAPER_DEPS_LOADED" not in globals():
+        evidence_cache.load_scraper_deps(globals())
+    resp = curl_requests.get(
+        "https://www.bing.com/search?" + urlencode({"q": query, "setlang": "en"}),
+        headers=DEFAULT_HEADERS,
+        impersonate="chrome",
+        timeout=15,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Bing HTTP {resp.status_code}")
+    return _parse_bing_html(resp.text, max_results=max_results)
 
 
 def _search_ddgs_fallback(
@@ -2015,6 +2083,18 @@ def _fetch_url_as_markdown(
     return result
 
 
+def _search_ddg_html_tier(
+    query: str, max_results: int = 10
+) -> list[dict[str, Any]]:
+    """Last-resort tier: DuckDuckGo html endpoint; raises on HTTP errors and anti-bot challenges."""
+    resp = _http_post(DDG_HTML_URL, data={"q": query})
+    if resp.status_code >= 400 or _is_ddg_anomaly(resp.status_code, resp.text):
+        raise RuntimeError(
+            f"HTTP {resp.status_code} (anti-bot challenge or error)"
+        )
+    return _parse_ddg_html(resp.text, max_results=max_results)
+
+
 def _search_duckduckgo(query: str, max_results: int = 10) -> str:
     norm_query = " ".join(query.split())
     with evidence_cache.CACHE_LOCK:
@@ -2040,38 +2120,30 @@ def _search_duckduckgo(query: str, max_results: int = 10) -> str:
         return cached
 
     results: list[dict[str, Any]] = []
-    tier1_blocked_or_failed = False
-    tier1_error_detail = ""
-
-    try:
-        resp = _http_post(DDG_HTML_URL, data={"q": query})
-        if resp.status_code >= 400 or _is_ddg_anomaly(
-            resp.status_code, resp.text
-        ):
-            tier1_blocked_or_failed = True
-            tier1_error_detail = (
-                f"HTTP {resp.status_code} (anti-bot challenge or error)"
-            )
-        else:
-            results = _parse_ddg_html(resp.text, max_results=10)
-    except Exception as exc:
-        tier1_blocked_or_failed = True
-        tier1_error_detail = str(exc)
-
-    if not results:
+    tier_errors: list[str] = []
+    # ddgs is primary; Bing HTML is the browserless fallback; DDG html is the last resort
+    # (it is the slowest tier when the DDG web IP is unreachable from the host network).
+    for tier_name, tier_fn in (
+        ("ddgs", _search_ddgs_fallback),
+        ("bing", _search_bing_fallback),
+        ("ddg-html", _search_ddg_html_tier),
+    ):
+        if results:
+            break
         try:
-            fallback_items = _search_ddgs_fallback(query, max_results=10)
             results = [
                 item
-                for item in fallback_items
+                for item in tier_fn(query, max_results=10)
                 if not _is_ad_url(item.get("href", ""))
             ][:10]
         except Exception as exc:
-            if tier1_blocked_or_failed:
-                return (
-                    f"ERROR: DuckDuckGo search failed ({tier1_error_detail}) "
-                    f"and ddgs fallback failed for '{query}': {exc}"
-                )
+            tier_errors.append(f"{tier_name}: {exc}")
+
+    if not results and tier_errors:
+        return (
+            f"ERROR: search failed on every tier for '{query}': "
+            f"{'; '.join(tier_errors)}"
+        )
 
     if not results:
         return f"No DuckDuckGo results found for query: '{query}'."
@@ -2827,7 +2899,7 @@ def search_website(
 ) -> str:
     """Search DuckDuckGo or read an http(s) page/PDF via query_or_url / queries_or_urls (outline, then section=).
 
-    Search DuckDuckGo (4-6 core terms; auto_open_top=1 or 'open: <query>' opens top primary URL in 1 call; result idx n = id rn), or read an http(s) page/PDF outline-first: a URL without filter_query returns an outline (<=1.2 KB, ids u1#1..), then section='u1#3' returns one section (<=3 KB; fetch one more section= if a fact is missing); filter_query keeps keyword filtering; include_code=False default. Or run <=10 items via queries_or_urls=[...] (or 'q1 || q2') with SQLite WAL cache, <=9.5 KB slack budget & URL dedup. CACHE-BEFORE-SEARCH: check ./docs/index.md (filter_query) -> ./docs/web_evidence/ & ./docs/reference/ first; skip live search when an immutable or fresh mutable-90d rule answers the slice, and persist used SOURCED atomic rules (<=25w, 0 prose) to ./docs/web_evidence/NN-slug.md. Check '## Search keywords' in ./docs/index.md: when in-domain include 1-2 reusable domain/standard concepts (ISO-NEN-IEC, IETF-RFC, NIST-SP-800, OWASP-ASVS, Python-stdlib; 0 keywords = NOT SEARCHED); SKOS Instance-Ban & Meta-Word Ban: NEVER send meta-words (zero-trust, no-fake-green) or case-specific proper nouns/IDs/numbers; on 0 hits relax in 1 step; exact RFC 3986 authority domains only."""
+    Search DuckDuckGo (4-6 core English terms; auto_open_top=1 or 'open: <query>' opens top primary URL in 1 call; result idx n = id rn), or read an http(s) page/PDF outline-first: a URL without filter_query returns an outline (<=1.2 KB, ids u1#1..), then section='u1#3' returns one section (<=3 KB; fetch one more section= if a fact is missing); filter_query keeps keyword filtering; include_code=False default. Or run <=10 items via queries_or_urls=[...] (or 'q1 || q2') with SQLite WAL cache, <=9.5 KB slack budget & URL dedup. CACHE-BEFORE-SEARCH: check ./docs/index.md (filter_query) -> ./docs/web_evidence/ & ./docs/reference/ first; skip live search when an immutable or fresh mutable-90d rule answers the slice, and persist used SOURCED atomic rules (<=25w, 0 prose) to ./docs/web_evidence/NN-slug.md. Check '## Search keywords' in ./docs/index.md: when in-domain include 1-2 reusable domain/standard concepts (ISO-NEN-IEC, IETF-RFC, NIST-SP-800, OWASP-ASVS, Python-stdlib; 0 keywords = NOT SEARCHED); SKOS Instance-Ban & Meta-Word Ban: NEVER send meta-words (zero-trust, no-fake-green) or case-specific proper nouns/IDs/numbers; on 0 hits relax in 1 step; exact RFC 3986 authority domains only."""
     ctx_tok = evidence_cache.set_active_ctx_roots(evidence_cache.extract_ctx_roots(ctx) if ctx is not None else None)
     try:
         validated = SearchWebsiteInput(

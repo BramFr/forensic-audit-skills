@@ -3,6 +3,7 @@ from pathlib import Path
 import httpx
 import pymupdf
 import pytest
+import server
 from pydantic import ValidationError
 
 from server import (
@@ -35,6 +36,12 @@ def _clear_session_caches(monkeypatch, tmp_path):
     for cache in (_SEARCH_CACHE, _URL_CACHE, _RAW_MD_CACHE, _PAGE_IDS, _ID_TO_URL, _RESULT_IDS):
         dict.clear(cache)
     _SESSION_SENT_BLOCKS.clear()
+    # Keep unit tests offline: ddgs/Bing tiers fail by default; tests override them explicitly.
+    def _tier_offline(query, max_results=10):
+        raise RuntimeError("tier disabled in unit tests")
+
+    monkeypatch.setattr("server._search_ddgs_fallback", _tier_offline)
+    monkeypatch.setattr("server._search_bing_fallback", _tier_offline)
     yield
     for conn in list(_SQLITE_CONNS.values()):
         try:
@@ -523,6 +530,9 @@ def test_ddg_http_202_anomaly_triggers_ddgs_fallback_and_filters_ads(monkeypatch
 
     monkeypatch.setattr("server._http_post", fake_post_202)
     monkeypatch.setattr(
+        "server._search_bing_fallback", lambda q, max_results=10: []
+    )
+    monkeypatch.setattr(
         "server._search_ddgs_fallback", fake_ddgs_fallback, raising=False
     )
 
@@ -551,14 +561,65 @@ def test_ddg_anomaly_and_ddgs_failure_returns_fail_closed_error(monkeypatch):
     def fake_ddgs_error(query, max_results=10):
         raise RuntimeError("All ddgs backends rate-limited or unreachable")
 
+    def fake_bing_error(query, max_results=10):
+        raise RuntimeError("Bing HTTP 429")
+
     monkeypatch.setattr("server._http_post", fake_post_202)
+    monkeypatch.setattr("server._search_bing_fallback", fake_bing_error)
     monkeypatch.setattr(
         "server._search_ddgs_fallback", fake_ddgs_error, raising=False
     )
 
     out = search_website("kaniko kubernetes non-root securityContext")
     assert out.startswith("ERROR:")
+    assert "bing: Bing HTTP 429" in out
     assert "No DuckDuckGo results found" not in out
+
+
+def test_ddg_anomaly_falls_back_to_bing_and_decodes_click_url(monkeypatch):
+    import base64
+
+    target = "https://docs.python.org/3/library/pathlib.html"
+    token = "a1" + base64.urlsafe_b64encode(target.encode()).decode().rstrip("=")
+    bing_html = (
+        '<ol><li class="b_algo"><h2><a href="https://www.bing.com/ck/a?!&&p=x&u='
+        + token
+        + '">pathlib docs</a></h2><div class="b_caption"><p>Object-oriented paths.</p></div></li></ol>'
+    )
+
+    def ddgs_blocked(query, max_results=10):
+        raise RuntimeError("ddgs backends unreachable")
+
+    def http_must_not_run(url, data, **kwargs):
+        raise AssertionError("DDG html tier should not run when Bing succeeds")
+
+    monkeypatch.setattr("server._http_post", http_must_not_run)
+    monkeypatch.setattr("server._search_ddgs_fallback", ddgs_blocked)
+    monkeypatch.setattr(
+        "server._search_bing_fallback",
+        lambda q, max_results=10: server._parse_bing_html(bing_html),
+    )
+
+    out = search_website("pathlib reference documentation")
+    assert target in out
+    assert "bing.com/ck" not in out
+
+
+def test_ddgs_primary_skips_bing_and_ddg_html(monkeypatch):
+    def must_not_run(*args, **kwargs):
+        raise AssertionError("fallback tier ran although ddgs succeeded")
+
+    monkeypatch.setattr(
+        "server._search_ddgs_fallback",
+        lambda q, max_results=10: [
+            {"title": "asyncio docs", "href": "https://docs.python.org/3/library/asyncio.html", "body": "x"}
+        ],
+    )
+    monkeypatch.setattr("server._search_bing_fallback", must_not_run)
+    monkeypatch.setattr("server._http_post", must_not_run)
+
+    out = search_website("python asyncio docs")
+    assert "https://docs.python.org/3/library/asyncio.html" in out
 
 
 def test_ddg_empty_200_and_ddgs_no_results_returns_no_results_message(monkeypatch):
@@ -568,6 +629,9 @@ def test_ddg_empty_200_and_ddgs_no_results_returns_no_results_message(monkeypatc
         return httpx.Response(200, text="<html><body></body></html>", request=request)
 
     monkeypatch.setattr("server._http_post", fake_post_200_empty)
+    monkeypatch.setattr(
+        "server._search_bing_fallback", lambda q, max_results=10: []
+    )
     monkeypatch.setattr(
         "server._search_ddgs_fallback", lambda q, max_results=10: []
     )
