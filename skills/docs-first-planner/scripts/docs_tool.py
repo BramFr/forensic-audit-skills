@@ -845,17 +845,38 @@ def collect_problems(docs, extra_evidence_roots=None):
             for ref_id in re.findall(r"\b(?:bugs?|feature|refactor|chore|research|security|reference|structure|web_evidence|playbook)/\d{2,}\b", sc_match.group(1)):
                 if ref_id not in all_known_ids:
                     problems.append(f"docs/index.md: Standing constraints references unknown item '{ref_id}'")
-        if re.search(r"^## Search keywords\b", text, flags=re.M):
-            pre_kw = re.split(r"^## Search keywords\b", text, maxsplit=1, flags=re.M)[0]
-            pre_hits = _inv03_hits(pre_kw)
-            if pre_hits:
-                problems.append(f"docs/index.md: INV-03 forbidden term(s) above Search keywords: {pre_hits}")
         if MSTART in text and MEND in text:  # module index is optional: only checked once it exists
             mtable, mwarnings = build_module_table(docs)
             problems.extend(mwarnings)
             mm = re.search(re.escape(MSTART) + r"\n?(.*?)\n?" + re.escape(MEND), text, re.S)
             if not mm or mm.group(1).strip() != mtable.strip():
                 problems.append("docs/index.md module table is out of sync with the MODULE.md files (run: docs_tool.py modules)")
+    proj_root = docs.resolve().parent
+    for mrel, _ in find_modules(docs):
+        mfp = proj_root / mrel
+        try:
+            mtxt = mfp.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        if POISON_RE.search(mtxt):
+            problems.append(f"{mrel.as_posix()}: MODULE.md contains imperative memory-poisoning payload")
+    return problems
+
+
+def _collect_inv03_warnings(docs):
+    """Emit non-blocking [WARN] notices for INV-03 domain-bias terms so human judgment decides."""
+    warnings = []
+    idx = docs / "index.md"
+    if idx.exists():
+        try:
+            text = idx.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            text = ""
+        kw_m = re.search(r"^## Search keywords\b", text, flags=re.M)
+        pre_kw = text[: kw_m.start()] if kw_m else text
+        pre_hits = _inv03_hits(pre_kw)
+        if pre_hits:
+            warnings.append(f"[WARN] docs/index.md: INV-03 domain-bias term(s) above Search keywords: {pre_hits}")
     proj_root = docs.resolve().parent
     scan_files = [
         *((proj_root / "skills").rglob("*.md") if (proj_root / "skills").is_dir() else []),
@@ -868,18 +889,13 @@ def collect_problems(docs, extra_evidence_roots=None):
             continue
         if SKIP_DIRS & set(sf.relative_to(proj_root).parts):
             continue
-        shits = _inv03_hits(sf.read_text(encoding="utf-8-sig"))
-        if shits:
-            problems.append(f"{sf.relative_to(proj_root).as_posix()}: INV-03 forbidden term(s) {shits}")
-    for mrel, _ in find_modules(docs):
-        mfp = proj_root / mrel
         try:
-            mtxt = mfp.read_text(encoding="utf-8-sig")
+            shits = _inv03_hits(sf.read_text(encoding="utf-8-sig", errors="replace"))
         except OSError:
             continue
-        if POISON_RE.search(mtxt):
-            problems.append(f"{mrel.as_posix()}: MODULE.md contains imperative memory-poisoning payload")
-    return problems
+        if shits:
+            warnings.append(f"[WARN] {sf.relative_to(proj_root).as_posix()}: INV-03 domain-bias term(s) {shits}")
+    return warnings
 
 
 def _add_related_backlinks(raw_text: str, doc_ids: list[str]) -> tuple[str | None, list[str]]:
@@ -1005,9 +1021,10 @@ def _apply_safe_fixes(docs: Path, dry_run: bool = False) -> list[str]:
 def cmd_check(docs, extra_evidence_roots=None, as_json=False, fix=False, dry_run=False):
     ev_files = _evidence_files(docs, extra_evidence_roots)
     _, notices = _validate_evidence_files(ev_files, docs)
+    fixed = _apply_safe_fixes(docs, dry_run=dry_run) if fix else []
+    notices.extend(_collect_inv03_warnings(docs))
     if notices and not as_json:
         print("\n".join(notices), file=sys.stderr)
-    fixed = _apply_safe_fixes(docs, dry_run=dry_run) if fix else []
     problems = collect_problems(docs, extra_evidence_roots)
     if as_json:
         payload = {"ok": not problems, "problems": problems, "warnings": notices}
