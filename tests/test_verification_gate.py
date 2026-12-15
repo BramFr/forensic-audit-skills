@@ -1232,3 +1232,37 @@ def test_ac2_depth3_state_discovery_stop_reconcile_and_bom_head(tmp_path: Path) 
     spec.loader.exec_module(vgh_mod)
     head_txt = vgh_mod._git_head_text(g_bom, bom_md)
     assert head_txt is not None and head_txt.startswith("---") and "\ufeff" not in head_txt
+
+
+
+def test_pre_tool_guard_blocks_unfiltered_large_text_read_only(tmp_path: Path) -> None:
+    """Block unfiltered read_file/Read/view on >50 KB text files; allow ranged reads (incl. Antigravity toolCall.args), binaries, and small files."""
+    env = _isolated_env(tmp_path)
+    big_log = tmp_path / "big.log"
+    big_log.write_text("x" * 60_000, encoding="utf-8")
+    small_log = tmp_path / "small.log"
+    small_log.write_text("x" * 1_000, encoding="utf-8")
+    big_img = tmp_path / "big.png"
+    big_img.write_bytes(b"\x89PNG" + b"\x00" * 60_000)
+
+    for bad_payload in (
+        {"toolCall": {"name": "read_file", "args": {"Path": str(big_log)}}},
+        {"toolCall": {"name": "view", "args": {"path": str(big_log), "view_range": []}}},
+        {"toolCall": {"name": "read_file", "args": {"Path": str(big_log), "view_range": [None, None]}}},
+        {"tool_name": "Read", "tool_input": {"file_path": str(big_log), "offset": False}},
+    ):
+        r_block = _run_hook(GUARD_HOOK, bad_payload, args=["--antigravity"], cwd=tmp_path, env=env)
+        assert r_block.returncode == 0
+        out_block = json.loads(r_block.stdout)
+        assert out_block.get("decision") == "deny", bad_payload
+        assert "compress_context" in out_block.get("reason", "")
+
+    for ok_payload in (
+        {"toolCall": {"name": "read_file", "args": {"Path": str(big_log), "StartLine": 1, "EndLine": 50}}},
+        {"tool_name": "Read", "tool_input": {"file_path": str(big_log), "offset": 1, "limit": 50}},
+        {"toolCall": {"name": "read_file", "args": {"Path": str(small_log)}}},
+        {"toolCall": {"name": "read_file", "args": {"Path": str(big_img)}}},
+    ):
+        r_ok = _run_hook(GUARD_HOOK, ok_payload, args=["--antigravity"], cwd=tmp_path, env=env)
+        assert r_ok.returncode == 0
+        assert json.loads(r_ok.stdout).get("decision") == "allow", ok_payload

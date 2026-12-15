@@ -15,6 +15,15 @@ if _HOOKS_DIR not in sys.path:
 import _hook_shared as hs  # noqa: E402
 
 _SAFE_ENV_SUFFIXES = (".example", ".template", ".sample")
+_LARGE_READ_BYTES = 50 * 1024
+_READ_ONLY_TOOLS = frozenset({"read_file", "read", "view_file", "view"})
+_TEXT_READ_EXTS = frozenset({
+    ".md", ".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".xml",
+    ".csv", ".tsv", ".py", ".js", ".ts", ".jsx", ".tsx", ".sh", ".ps1", ".sql",
+    ".html", ".css", ".ini", ".cfg", ".conf",
+})
+_RANGE_KEYS = frozenset({"startline", "endline", "start_line", "end_line", "offset", "limit", "view_range", "byteoffset", "byte_offset"})
+_TOOL_ARG_KEYS = frozenset({"toolcall", "tool_input", "toolinput", "toolargs", "arguments", "args", "input", "parameters"})
 
 _DESTRUCTIVE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -124,6 +133,58 @@ def _normalize_git_variants(cmd: str) -> list[str]:
     return variants
 
 
+def _has_range_value(val: object) -> bool:
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, (list, tuple, set)):
+        return any(_has_range_value(x) for x in val)
+    if isinstance(val, dict):
+        return bool(val)
+    return str(val).strip() != ""
+
+
+def _has_read_range(payload: dict) -> bool:
+    stack = [payload]
+    while stack:
+        cur = stack.pop()
+        if not isinstance(cur, dict):
+            continue
+        for k, v in cur.items():
+            if k.lower() in _RANGE_KEYS and _has_range_value(v):
+                return True
+            if k.lower() in _TOOL_ARG_KEYS and isinstance(v, dict):
+                stack.append(v)
+    return False
+
+
+def _large_read_block(payload: dict, path_strs: list[str]) -> str | None:
+    if _has_read_range(payload):
+        return None
+    cwd = hs.resolve_cwd(payload)
+    for raw in path_strs:
+        try:
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            p = Path(stripped).expanduser()
+            if not p.is_absolute():
+                p = cwd / p
+            if p.suffix.lower() not in _TEXT_READ_EXTS:
+                continue
+            if not p.is_file():
+                continue
+            sz = p.stat().st_size
+            if sz > _LARGE_READ_BYTES:
+                return (
+                    f"Blocked by pre_tool_guard_hook: unfiltered read of large file '{raw}' "
+                    f"({sz} B > {_LARGE_READ_BYTES} B). Use compress_context(file_path=..., "
+                    "section='--grep:term@N') or specify StartLine/EndLine."
+                )
+        except (OSError, ValueError):
+            continue
+    return None
+
+
 def _check_payload(payload: dict) -> str | None:
     if not isinstance(payload, dict):
         return None
@@ -145,6 +206,11 @@ def _check_payload(payload: dict) -> str | None:
         for p in path_strs:
             if _is_secret_path(p):
                 return f"Blocked by pre_tool_guard_hook: access to secret path '{p}'."
+
+    if path_strs and tool_low in _READ_ONLY_TOOLS:
+        large_err = _large_read_block(payload, path_strs)
+        if large_err:
+            return large_err
 
     is_view_editor = tool_low == "str_replace_editor" and any(c.strip().lower() in ("view", "view_range") for c in cmds)
     if path_strs and tool_low in hs._MUTATION_TOOLS and not is_view_editor and _is_tdd_guard_active(payload):
