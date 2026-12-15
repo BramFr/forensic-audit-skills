@@ -1507,3 +1507,17 @@ def test_lookup_literal_frontmatter_hit_outranks_stem_only_hit(tmp_path: Path):
     out = _run_dt(["--docs", str(docs), "lookup", "caching"]).stdout
     assert "EV-S|" in out and "EV-F|" in out
     assert out.index("EV-F|") < out.index("EV-S|")
+
+
+def test_lookup_playbook_lines_match_by_stem(tmp_path: Path):
+    docs, ev = _init_project(tmp_path)
+    (ev / "01-ev.md").write_text(
+        f"---\nid: web_evidence/01\ntitle: PB Ev\ncategory: web_evidence\nstatus: done\nsummary: Ev for pb\n---\n{V2_HDR}\n"
+        "EV-P1|https://example.org/pb|2026-11-16|Colours|Unrelated colour rule.|immutable|Colours differ.|2026-11-16|1\n",
+        encoding="utf-8",
+    )
+    pb_dir = docs / "playbook"
+    pb_dir.mkdir()
+    (pb_dir / "01-cal.md").write_text(_pb_doc("playbook/01", "calibration-limits"), encoding="utf-8")
+    out = _run_dt(["--docs", str(docs), "lookup", "calibrating"]).stdout  # 'calibrating' is not a substring of any line
+    assert "playbook/01#" in out and "calibration" in out

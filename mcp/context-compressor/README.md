@@ -20,11 +20,10 @@
   - Converts Markdown tables with $\ge 2$ data rows into Positional Pipe-DSV (`#schema:Col1|Col2` + `val1|val2`) when `dsv_for_flat_lists=True`, while preserving 1-row tables (`|col|`), YAML frontmatter, code fences, URLs, IPs, and identifier casing verbatim.
 - **Lossless JSON, CSV/TSV, YAML & TOML Compression (`.json`, `.csv`, `.tsv`, `.yaml`, `.yml`, `.toml`)**:
   - Supports `section="key1,key2"` on JSON objects, converts top-level or nested dict flat lists ($\ge 2$ scalar objects) and `.csv`/`.tsv` files into Positional Pipe-DSV (`#schema:col1|col2...`), minifies general JSON via RFC 8259, and strips full-line `#` comments and extra blank lines from `.yaml`/`.toml`.
+- **Grep selector (ctx_search for big files/logs)**: `section="--grep:term1,term2@N"` returns BM25-ranked (in-memory SQLite FTS5, porter) hit lines with line numbers and +-N context (default 2, max 10), hard-capped at <= 9,500 B incl. headers; each comma/space term is one phrase. Falls back to substring match without FTS5.
 
 ## Verify
 
 ```powershell
 uv run --directory mcp/context-compressor pytest tests/test_server.py ../../tests/test_sync_library.py ../../tests/test_verification_gate.py -q
 ```
-
-- **Grep selector (ctx_search for big files/logs)**: `section="--grep:term1,term2@N"` returns BM25-ranked (in-memory SQLite FTS5, porter) hit lines with line numbers and +-N context (default 2, max 10), hard-capped at <= 9,500 B incl. headers; each comma/space term is one phrase. Falls back to substring match without FTS5.

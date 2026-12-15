@@ -1051,6 +1051,25 @@ def cmd_check(docs, extra_evidence_roots=None, as_json=False, fix=False, dry_run
     print("docs OK")
 
 
+def _fts_text_ranks(texts, terms):
+    """{index: bm25 position} of texts matching any term via in-memory FTS5 (porter); {} if unavailable."""
+    toks = [t for t in (re.sub(r"\W", "", x) for x in terms) if t]
+    if not toks or not texts:
+        return {}
+    try:
+        con = sqlite3.connect(":memory:")
+        try:
+            con.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter')")
+            con.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", [(i + 1, x) for i, x in enumerate(texts)])
+            q = " OR ".join(f'"{t}"' for t in toks)
+            found = con.execute("SELECT rowid FROM t WHERE t MATCH ? ORDER BY bm25(t)", (q,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    return {rid - 1: pos for pos, (rid,) in enumerate(found)}
+
+
 def _fts_row_ranks(files, terms):
     """BM25 rank of evidence rows via in-memory SQLite FTS5 (porter stemming); {} when FTS5 is unavailable.
 
@@ -1173,6 +1192,7 @@ def cmd_lookup(docs, query, extra_evidence_roots=None, limit=15):
         if shown < total_hits:
             out.append(f"#truncated: showed {shown} of {total_hits} matches (narrow query or raise --limit)")
     pb_hits = []
+    pb_cand = []
     for pf in _playbook_files(docs):
         pf_fm = parse_frontmatter(pf) or {}
         pf_id = pf_fm.get("id") or pf.stem
@@ -1190,10 +1210,13 @@ def cmd_lookup(docs, query, extra_evidence_roots=None, limit=15):
                 continue
             if not ps or ps.startswith("#"):
                 continue
-            sc = sum(1 for t in terms if t in ps.lower() or t in cur_sec.lower())
-            if sc > 0:
-                evs = ",".join(sorted(set(EV_CITE_RE.findall(ps))))
-                pb_hits.append((-sc, pf_id, f"{pf_id}#{cur_sec}|{evs}|{ps[:120]}|{pb_rel}"))
+            pb_cand.append((pf_id, cur_sec, ps, pb_rel))
+    pb_stem = _fts_text_ranks([c[2] for c in pb_cand], terms)
+    for ci, (pf_id, cur_sec, ps, pb_rel) in enumerate(pb_cand):
+        sc = sum(1 for t in terms if t in ps.lower() or t in cur_sec.lower())
+        if sc > 0 or ci in pb_stem:  # stem-only (FTS5) matches keep score 0 -> rank below literal ones
+            evs = ",".join(sorted(set(EV_CITE_RE.findall(ps))))
+            pb_hits.append((-sc, pf_id, f"{pf_id}#{cur_sec}|{evs}|{ps[:120]}|{pb_rel}"))
     if pb_hits:
         pb_hits.sort(key=lambda x: (x[0], x[1], x[2]))
         if not out:

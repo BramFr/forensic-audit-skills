@@ -4,6 +4,10 @@ All notable changes to **Forensic Audit Skills** are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- **`mcp/context-compressor`:** `section="--grep:term1,term2@N"` (ctx_search for logs/big files): BM25-ranked hit lines (in-memory SQLite FTS5, porter) with +-N context and line numbers, hard-capped at <= 9,500 B; substring fallback without FTS5.
+- **`docs_tool.py lookup`:** FTS5 porter stem matching for evidence rows and playbook lines (e.g. `caching` finds `cached`); stem-only hits rank below literal matches. In-memory index, nothing persisted.
+
 ### Fixed
 - **`mcp/web-search`:** DuckDuckGo now answers HTTP 202 bot challenges (and the `ddgs` backends are rate-limited/blocked), so search returned nothing. Added a direct Bing HTML fallback tier (`_search_bing_fallback`, decodes `/ck/a` click links); errors from all tiers are reported.
 
