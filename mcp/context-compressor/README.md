@@ -26,3 +26,5 @@
 ```powershell
 uv run --directory mcp/context-compressor pytest tests/test_server.py ../../tests/test_sync_library.py ../../tests/test_verification_gate.py -q
 ```
+
+- **Grep selector (ctx_search for big files/logs)**: `section="--grep:term1,term2@N"` returns BM25-ranked (in-memory SQLite FTS5, porter) hit lines with line numbers and +-N context (default 2, max 10), hard-capped at <= 9,500 B incl. headers; each comma/space term is one phrase. Falls back to substring match without FTS5.

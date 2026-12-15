@@ -2571,3 +2571,77 @@ def test_feature51_skill_library_routing_search_batch_and_errors(tmp_path: Path,
     assert lib_root.is_dir()
 
 
+
+
+def test_grep_selector_bm25_ranked_log_lines_with_context(tmp_path: Path):
+    """ctx_search: --grep returns ranked hit lines +-N ctx with line numbers, bounded, stems terms."""
+    lines = [f"2026-01-01 INFO heartbeat {i}" for i in range(10000)]
+    lines[4000] = "2026-01-01 ERROR connection timeouts to db-1"
+    lines[9000] = "2026-01-01 ERROR timeout while reading"
+    (tmp_path / "big.log").write_text("\n".join(lines), encoding="utf-8")
+    out = compress_context("big.log", section="--grep:timeout@1", workspace_root=str(tmp_path))
+    assert out.startswith("#grep: 2 of 2")
+    assert "4001: 2026-01-01 ERROR connection timeouts" in out  # porter: timeouts -> timeout
+    assert "9001: 2026-01-01 ERROR timeout while reading" in out
+    assert "4000: 2026-01-01 INFO heartbeat 3999" in out  # ctx line before the hit
+    assert len(out.encode("utf-8")) <= 9_500
+    none = compress_context("big.log", section="--grep:nonexistentterm", workspace_root=str(tmp_path))
+    assert none.startswith("#grep: 0 matches")
+
+
+def test_grep_selector_hard_byte_cap_edge_cases(tmp_path: Path):
+    """Strict <= 9500 B for huge @N, multi-byte lines, disjoint hits; invalid selectors error; hyphen term is a phrase."""
+    wide = "\u00e9" * 300
+    lines = [f"{wide} row{i}" for i in range(400)]
+    for i in range(0, 400, 2):
+        lines[i] = f"{wide} needle {i}"
+    lines[7] = "conn to db-1 failed"
+    lines[8] = "date 2026-01-01 only"
+    (tmp_path / "w.log").write_text("\n".join(lines), encoding="utf-8")
+    for spec in ("--grep:needle@99", "--grep:needle@0", "--grep:needle@3"):
+        out = compress_context("w.log", section=spec, workspace_root=str(tmp_path))
+        assert out.startswith("#grep:") and len(out.encode("utf-8")) <= 9_500, spec
+    assert compress_context("w.log", section="--grep:needle@abc", workspace_root=str(tmp_path)).startswith("ERROR:")
+    assert compress_context("w.log", section="--grep:", workspace_root=str(tmp_path)).startswith("ERROR:")
+    phrase = compress_context("w.log", section="--grep:db-1@0", workspace_root=str(tmp_path))
+    assert "8: conn to db-1 failed" in phrase and "date 2026-01-01" not in phrase
+
+
+def test_grep_selector_robustness_case_unicode_and_cap(tmp_path: Path):
+    lines = [f"row {i}" for i in range(300)]
+    lines[10] = "conn to db-1 failed"
+    (tmp_path / "r.log").write_text("\n".join(lines), encoding="utf-8")
+    ws = str(tmp_path)
+    assert "10: row 9" in compress_context("r.log", section="--GREP:db-1@1", workspace_root=ws)
+    assert compress_context("r.log", section="--grep:db-1@\u00b2", workspace_root=ws).startswith("ERROR:")
+    big = "\U0001d400" * 80  # 4-byte chars in the term display
+    out = compress_context("r.log", section=f"--grep:{big},row@10", workspace_root=ws)
+    assert len(out.encode("utf-8")) <= 9_500
+    # without FTS5 the substring fallback must still match hyphenated phrases
+    import sqlite3 as _sq
+    real = _sq.connect
+    try:
+        def boom(*a, **k):
+            raise _sq.Error("no fts5")
+        _sq.connect = boom
+        assert "11: conn to db-1 failed" in compress_context("r.log", section="--grep:db-1@0", workspace_root=ws)
+    finally:
+        _sq.connect = real
+
+
+def test_grep_guard_loop_keeps_top_hit_and_reports_truncation(tmp_path: Path):
+    """Fragmented context (multi-byte long lines skipped, short lines admitted) forces the hard-cap guard loop."""
+    long_ln = "\U0001f600" * 300
+    lines = [("s" if i % 2 == 0 else long_ln) for i in range(900)]
+    hits = list(range(31, 800, 26))
+    for h in hits:
+        lines[h] = "needle"
+    lines[hits[0]] = "needle needle"
+    (tmp_path / "g.log").write_text("\n".join(lines), encoding="utf-8")
+    out = compress_context("g.log", section="--grep:needle@10", workspace_root=str(tmp_path))
+    assert len(out.encode("utf-8")) <= 9_500
+    assert f"{hits[0] + 1}: needle needle" in out  # best BM25 hit survives the guard
+    m = re.match(r"#grep: (\d+) of (\d+) matching", out)
+    assert m and int(m.group(1)) < int(m.group(2)) == len(hits)
+    assert "#truncated:" in out
+    assert compress_context("g.log", section="--grep:needle@" + "9" * 5000, workspace_root=str(tmp_path)).startswith("#grep:")

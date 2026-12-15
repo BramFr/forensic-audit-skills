@@ -1051,6 +1051,38 @@ def cmd_check(docs, extra_evidence_roots=None, as_json=False, fix=False, dry_run
     print("docs OK")
 
 
+def _fts_row_ranks(files, terms):
+    """BM25 rank of evidence rows via in-memory SQLite FTS5 (porter stemming); {} when FTS5 is unavailable.
+
+    Derived on the fly from the markdown (no persistent index, so nothing can go stale).
+    """
+    toks = [t for t in (re.sub(r"\W", "", x) for x in terms) if t]
+    rows = []
+    for fi, f in enumerate(files):
+        try:
+            text = f.read_text(encoding="utf-8-sig")
+        except OSError:
+            continue
+        for line in text.splitlines():
+            st = line.strip()
+            if EV_ROW_RE.match(st):
+                rows.append((fi, st))
+    if not toks or not rows:
+        return {}
+    try:
+        con = sqlite3.connect(":memory:")
+        try:
+            con.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter')")
+            con.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", [(i + 1, r[1]) for i, r in enumerate(rows)])
+            q = " OR ".join(f'"{t}"' for t in toks)
+            found = con.execute("SELECT rowid FROM t WHERE t MATCH ? ORDER BY bm25(t)", (q,)).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return {}
+    return {rows[rid - 1]: pos for pos, (rid,) in enumerate(found)}
+
+
 def cmd_lookup(docs, query, extra_evidence_roots=None, limit=15):
     terms = [t.lower() for t in re.split(r"\W+", query or "") if len(t) >= 2]
     if not terms:
@@ -1061,6 +1093,7 @@ def cmd_lookup(docs, query, extra_evidence_roots=None, limit=15):
         print("NO WEB EVIDENCE FILES FOUND")
         return
     today = date.today()
+    stem_rank = _fts_row_ranks(files, terms)
     hits = []
     matched_tags = []
     seen_tags = set()
@@ -1090,7 +1123,8 @@ def cmd_lookup(docs, query, extra_evidence_roots=None, limit=15):
             tier_txt = f"T{cols[8]}" if len(cols) == 9 else "legacy"
             row_hay = f"{ev_id} {src_url} {slice_txt} {rule_txt} {quote_txt} {stab} {tier_txt}".lower()
             row_score = sum(t in row_hay for t in terms)
-            if row_score == 0 and fm_score == 0:
+            stem_pos = stem_rank.get((file_idx, st))
+            if row_score == 0 and fm_score == 0 and stem_pos is None:
                 continue
             flag = ""
             if stab == "volatile-verify-t":
@@ -1099,12 +1133,13 @@ def cmd_lookup(docs, query, extra_evidence_roots=None, limit=15):
                 dt = _extract_leading_date(date_ver)
                 if dt and (today - dt).days > 90:
                     flag = " [STALE]"
-            total = row_score * 3 + fm_score
-            file_rows.append((-total, ev_id, f"{ev_id}|{src_url}|{date_ver}{flag}|{slice_txt}|{rule_txt}|{stab}|{tier_txt}|{rel}"))
+            total = row_score * 3 + fm_score  # stem-only (FTS5) matches stay at 0 -> rank below every literal match
+            bm = stem_pos if stem_pos is not None else 10**9
+            file_rows.append((-total, bm, ev_id, f"{ev_id}|{src_url}|{date_ver}{flag}|{slice_txt}|{rule_txt}|{stab}|{tier_txt}|{rel}"))
         if file_rows:
-            file_rows.sort(key=lambda item: (item[0], item[1]))
+            file_rows.sort(key=lambda item: (item[0], item[1], item[2]))
             per_score_rank = {}
-            for neg_total, ev_id, formatted in file_rows:
+            for neg_total, _bm, ev_id, formatted in file_rows:
                 rank_in_file = per_score_rank.get(neg_total, 0)
                 per_score_rank[neg_total] = rank_in_file + 1
                 hits.append((neg_total, rank_in_file, file_idx, ev_id, formatted))

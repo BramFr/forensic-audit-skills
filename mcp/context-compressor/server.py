@@ -7,6 +7,7 @@ import io
 import json
 import os
 import re
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Annotated, Any
@@ -90,7 +91,7 @@ class CompressContextInput(BaseModel):
     section: str | None = Field(
         default=None,
         description=(
-            "Optional selector: '--raw-lines:A-B' / 'LA-LB' (exact lines for Edit); "
+            "Optional selector: '--raw-lines:A-B' / 'LA-LB' (exact lines for Edit); '--grep:term1,term2@N' (BM25 ranked hit lines +-N ctx, <=9.5 KB, for logs/big files); "
             "for .md/.txt '--frontmatter', '--headings', '--all', 'Why,Scope', or '--raw-section:H'; "
             "for .py '--impact:fn1,fn2'; for .py/.ts/.js '--signatures' or '--exact-symbol:fn' / 'fn,Cls'; "
             "for .json/.yaml/.toml '--summary' or 'k1,k2'."
@@ -405,6 +406,101 @@ def _extract_raw_line_ranges(raw_text: str, raw_sec: str, file_path: str) -> str
         b_clamped = min(b, n)
         blocks.append(f"# L{a}-L{b_clamped}\n" + "\n".join(lines[a - 1 : b_clamped]))
     return "\n\n".join(blocks)
+
+
+_GREP_MAX_BYTES = 9_500
+_GREP_MAX_LINE = 300
+
+
+def _extract_grep_lines(raw_text: str, raw_sec: str, file_path: str) -> str | None:
+    """ctx_search for big files/logs: '--grep:term1,term2[@N]' -> BM25-ranked hit lines +-N context (default 2).
+
+    Uses an in-memory SQLite FTS5 index (porter); falls back to substring match. Output <= _GREP_MAX_BYTES.
+    """
+    s = raw_sec.strip()
+    low = s.lower()
+    if not (low == "--grep" or low.startswith(("--grep:", "--grep ", "grep:"))):
+        return None
+    spec = s[low.find("grep") + 4 :].lstrip(": ").strip()
+    ctx = 2
+    m_ctx = re.search(r"@(\S*)\s*$", spec)
+    if m_ctx:
+        if not (m_ctx.group(1).isascii() and m_ctx.group(1).isdigit()):
+            return f"ERROR: Ongeldige @N in grep-selector '{raw_sec}' voor '{file_path}'."
+        _dg = m_ctx.group(1).lstrip("0") or "0"
+        ctx = 10 if len(_dg) > 2 else min(int(_dg), 10)
+        spec = spec[: m_ctx.start()]
+    # each comma/whitespace-separated term becomes one FTS5 phrase (so 'db-1' stays 'db 1', not OR)
+    phrases = []
+    for raw_t in re.split(r"[,\s]+", spec):
+        toks = re.findall(r"[^\W_]+", raw_t)
+        if toks:
+            phrases.append(toks)
+    if not phrases:
+        return f"ERROR: Lege grep-selector '{raw_sec}' voor '{file_path}'."
+    shown_terms = ",".join("-".join(p) for p in phrases).encode("utf-8")[:80].decode("utf-8", "ignore")
+    lines = raw_text.splitlines()
+    n = len(lines)
+    ranked: list[int] = []
+    try:
+        con = sqlite3.connect(":memory:")
+        try:
+            con.execute("CREATE VIRTUAL TABLE t USING fts5(x, tokenize='porter')")
+            con.executemany("INSERT INTO t(rowid, x) VALUES (?, ?)", enumerate(lines, 1))
+            q = " OR ".join('"' + " ".join(p) + '"' for p in phrases)
+            ranked = [r for (r,) in con.execute("SELECT rowid FROM t WHERE t MATCH ? ORDER BY bm25(t), rowid", (q,))]
+        finally:
+            con.close()
+    except sqlite3.Error:
+        pats = [re.compile(r"[\W_]+".join(map(re.escape, p)), re.IGNORECASE) for p in phrases]
+        ranked = [i for i, ln in enumerate(lines, 1) if any(pt.search(ln) for pt in pats)]
+    if not ranked:
+        return f"#grep: 0 matches for {shown_terms} in '{file_path}' ({n} lines)"
+
+    def _cost(i: int) -> int:
+        return len(f"{i}: {lines[i - 1][:_GREP_MAX_LINE]}".encode("utf-8")) + 1
+
+    budget = _GREP_MAX_BYTES - 400  # reserve header + footer
+    covered: set[int] = set()
+    used = 0
+    shown_hits = 0
+    for hit in ranked:
+        if hit in covered:
+            shown_hits += 1
+            continue
+        if used + 24 + _cost(hit) > budget:
+            break
+        used += 24 + _cost(hit)  # 24 B conservative run-header allowance
+        covered.add(hit)
+        shown_hits += 1
+        for d in range(1, ctx + 1):
+            for i in (hit - d, hit + d):
+                if 1 <= i <= n and i not in covered and used + _cost(i) <= budget:
+                    covered.add(i)
+                    used += _cost(i)
+    def _render() -> str:
+        out = [f"#grep: {shown_hits} of {len(ranked)} matching lines shown for {shown_terms} ({n} lines; ranked BM25, ctx +-{ctx})"]
+        run: list[int] = []
+        for i in sorted(covered) + [None]:  # type: ignore[list-item]
+            if run and (i is None or i != run[-1] + 1):
+                out.append(f"# L{run[0]}-L{run[-1]}")
+                out.extend(f"{j}: {lines[j - 1][:_GREP_MAX_LINE]}" for j in run)
+                run = []
+            if i is not None:
+                run.append(i)
+        if shown_hits < len(ranked):
+            out.append(f"#truncated: showed {shown_hits} of {len(ranked)} matches (narrow terms or lower @N)")
+        return "\n".join(out)
+
+    ranked_set = set(ranked)
+    rank_pos = {h: idx for idx, h in enumerate(ranked)}
+    result = _render()
+    while len(result.encode("utf-8")) > _GREP_MAX_BYTES and len(covered) > 1:  # hard guarantee
+        ctx_only = covered - ranked_set
+        covered.discard(max(ctx_only) if ctx_only else max(covered, key=rank_pos.__getitem__))
+        shown_hits = sum(1 for h in ranked if h in covered)
+        result = _render()
+    return result
 
 
 def _is_scalar(value: Any) -> bool:
@@ -2053,6 +2149,9 @@ def _compress_single_target(
         raw_lines_out = _extract_raw_line_ranges(raw_text, raw_sec, v_file_path)
         if raw_lines_out is not None:
             return raw_lines_out, True, None
+        grep_out = _extract_grep_lines(raw_text, raw_sec, v_file_path)
+        if grep_out is not None:
+            return grep_out, True, None
 
     exact_mode = False
     for pfx in ("--exact-symbol", "--raw-symbol", "--raw-section", "exact-symbol:", "raw-symbol:", "raw-section:"):
@@ -2599,7 +2698,7 @@ def compress_context(
         Field(
             default=None,
             description=(
-                "Optional selector: '--raw-lines:A-B' / 'LA-LB' (exact lines for Edit); "
+                "Optional selector: '--raw-lines:A-B' / 'LA-LB' (exact lines for Edit); '--grep:term1,term2@N' (BM25 ranked hit lines +-N ctx, <=9.5 KB, for logs/big files); "
                 "for .md/.txt '--frontmatter', '--headings', '--all', 'Why,Scope', or '--raw-section:H'; "
                 "for .py '--impact:fn1,fn2'; for .py/.ts/.js '--signatures' or '--exact-symbol:fn' / 'fn,Cls'; "
                 "for .json/.yaml/.toml '--summary' or 'k1,k2'."

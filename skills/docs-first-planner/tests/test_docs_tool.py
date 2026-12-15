@@ -1474,3 +1474,36 @@ def test_feature52_index_byte_cap_archive_get_and_restore(tmp_path: Path):
 
 
 
+
+
+def test_lookup_fts5_stem_match_ranks_below_literal(tmp_path: Path):
+    """FTS5 (porter): 'caching' finds the 'cache' row without a literal substring hit; literal hits rank first."""
+    docs, ev = _init_project(tmp_path)
+    (ev / "01-ev.md").write_text(
+        f"---\nid: web_evidence/01\ntitle: Ev\ncategory: web_evidence\nstatus: done\nsummary: Ev\n---\n{V2_HDR}\n"
+        "EV-A|https://example.org/a|2026-11-16|Revalidation|Caching must revalidate stale entries.|immutable|Caching must revalidate.|2026-11-16|1\n"
+        "EV-B|https://example.org/b|2026-11-16|Storage|A cached response is reused.|immutable|A cached response is reused.|2026-11-16|1\n"
+        "EV-C|https://example.org/c|2026-11-16|Other|Unrelated rule about colours.|immutable|Colours differ.|2026-11-16|1\n",
+        encoding="utf-8",
+    )
+    out = _run_dt(["--docs", str(docs), "lookup", "caching"]).stdout
+    assert "EV-A|" in out and "EV-B|" in out  # EV-B only via porter stem (cached -> cach)
+    assert "EV-C|" not in out
+    assert out.index("EV-A|") < out.index("EV-B|")
+
+
+def test_lookup_literal_frontmatter_hit_outranks_stem_only_hit(tmp_path: Path):
+    docs, ev = _init_project(tmp_path)
+    (ev / "01-stem.md").write_text(
+        f"---\nid: web_evidence/01\ntitle: A\ncategory: web_evidence\nstatus: done\nsummary: A\n---\n{V2_HDR}\n"
+        "EV-S|https://example.org/s|2026-11-16|Storage|A cached response is reused.|immutable|A cached response is reused.|2026-11-16|1\n",
+        encoding="utf-8",
+    )
+    (ev / "02-lit.md").write_text(
+        f"---\nid: web_evidence/02\ntitle: B\ncategory: web_evidence\nstatus: done\nsummary: caching notes\n---\n{V2_HDR}\n"
+        "EV-F|https://example.org/f|2026-11-16|Other|Unrelated rule about colours.|immutable|Colours differ.|2026-11-16|1\n",
+        encoding="utf-8",
+    )
+    out = _run_dt(["--docs", str(docs), "lookup", "caching"]).stdout
+    assert "EV-S|" in out and "EV-F|" in out
+    assert out.index("EV-F|") < out.index("EV-S|")
