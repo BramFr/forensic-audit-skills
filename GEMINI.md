@@ -21,6 +21,7 @@ Load detailed rules on demand via `compress_context` (`mcp/context-compressor`, 
 - `file_path="skill-tree"` -> compact manifest; `skill:<node>` (pass `section="--no-l0"` on root calls where `L0` is pinned; omit on isolated subagents so `L0` bundles).
 - Planner/FP: `skill:planner/{core,persist}`, `skill:fp/{intake,dimensions,grill,gates,execute}`, `skill:evidence/self-learning`, `skill:execution/shared` (only when `Visual_Deliverable = true`, load conditional visual nodes via `docs-first-planner`).
 - Audits: `skill:audit/{brief,principles,loop,report}`, `skill:sec/{scope,loop,report}`, `skill:site/{crawl,loop,handover}`.
+- Domain constraints: if `docs/constraints/` exists, load in 1 call pre-edit via `compress_context(file_path="docs/constraints", filter_query="<domain> <cross-cutting>")` (pass to subagents; run local guard after edits).
 - Web research: `docs_tool.py brief/lookup/plan-search` + `docs/web_evidence` first (ignore `docs/archive/`), then `search_website(queries_or_urls=[...], auto_open_top=1)` (`<= 8` uncached; Anti-URL-Guessing).
 
 ## Antigravity Hook Contract

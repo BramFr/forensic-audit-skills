@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python -B hooks/playbook_brief_hook.py --antigravity",
+        "command": "python -B hooks/playbook_brief_hook.py --antigravity --session-start",
         "timeout": 10
       }
     ],

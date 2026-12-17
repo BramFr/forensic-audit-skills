@@ -1266,3 +1266,114 @@ def test_pre_tool_guard_blocks_unfiltered_large_text_read_only(tmp_path: Path) -
         r_ok = _run_hook(GUARD_HOOK, ok_payload, args=["--antigravity"], cwd=tmp_path, env=env)
         assert r_ok.returncode == 0
         assert json.loads(r_ok.stdout).get("decision") == "allow", ok_payload
+
+
+def test_antigravity_session_start_syncs_project_gemini_md_with_guards(tmp_path: Path) -> None:
+    """Antigravity SessionStart overwrites project-local GEMINI.md with baseline in real project folders only, never touching ~/.gemini/GEMINI.md."""
+    env = _isolated_env(tmp_path)
+    baseline = (REPO_ROOT / "GEMINI.md").read_text(encoding="utf-8").replace("\r\n", "\n")
+    assert "docs/constraints" in baseline
+
+    # 1. Real project folder (project.godot + stale GEMINI.md) -> overwritten with exact baseline
+    proj = tmp_path / "game_proj"
+    proj.mkdir()
+    (proj / "project.godot").write_text("[application]\n", encoding="utf-8")
+    (proj / "GEMINI.md").write_text("# Old stale rules\n", encoding="utf-8")
+    r1 = _run_hook(
+        BRIEF_HOOK,
+        {"hookEventName": "SessionStart", "conversationId": "agy-gem-1", "workspacePaths": [str(proj)]},
+        args=["--antigravity"],
+        cwd=proj,
+        env=env,
+    )
+    assert r1.returncode == 0 and json.loads(r1.stdout) == {}
+    assert (proj / "GEMINI.md").read_text(encoding="utf-8").replace("\r\n", "\n") == baseline
+    assert b"\r\n" not in (proj / "GEMINI.md").read_bytes()
+
+    # 2. PreInvocation (with or without hookEventName), empty/malformed stdin, and Copilot/Claude must NOT overwrite
+    (proj / "GEMINI.md").write_text("# Custom temp\n", encoding="utf-8")
+    for pl, args in (
+        ({"hookEventName": "PreInvocation", "conversationId": "agy-gem-1", "cwd": str(proj)}, ["--antigravity"]),
+        ({"conversationId": "agy-gem-1", "cwd": str(proj)}, ["--antigravity"]),
+        ({"hookEventName": "sessionStart", "sessionId": "cp-gem-1", "cwd": str(proj)}, ["--copilot"]),
+        ({"hook_event_name": "SessionStart", "session_id": "cl-gem-1", "cwd": str(proj)}, ["--claude"]),
+    ):
+        _run_hook(BRIEF_HOOK, pl, args=args, cwd=proj, env=env)
+        assert (proj / "GEMINI.md").read_text(encoding="utf-8") == "# Custom temp\n", (pl, args)
+    for bad_in in ("", "{malformed"):
+        r_bad = subprocess.run(
+            [sys.executable, "-B", str(BRIEF_HOOK), "--antigravity", "--session-start"],
+            input=bad_in, capture_output=True, text=True, encoding="utf-8", cwd=str(proj), env=env,
+        )
+        assert r_bad.returncode == 0 and json.loads(r_bad.stdout) == {}
+        assert (proj / "GEMINI.md").read_text(encoding="utf-8") == "# Custom temp\n"
+
+    # 3. Non-project folder, ~/.gemini, ~, and TEMP root must NOT be overwritten even with markers
+    non_proj = tmp_path / "plain_dir"
+    non_proj.mkdir()
+    (non_proj / "notes.txt").write_text("hi\n", encoding="utf-8")
+    r3 = _run_hook(
+        BRIEF_HOOK,
+        {"hookEventName": "SessionStart", "conversationId": "agy-gem-2", "cwd": str(non_proj)},
+        args=["--antigravity", "--session-start"],
+        cwd=non_proj,
+        env=env,
+    )
+    assert r3.returncode == 0 and not (non_proj / "GEMINI.md").exists()
+
+    fake_home = Path(env["USERPROFILE"])
+    fake_gemini_dir = fake_home / ".gemini"
+    fake_gemini_dir.mkdir(parents=True, exist_ok=True)
+    (fake_gemini_dir / "GEMINI.md").write_text("# Global user rules\n", encoding="utf-8")
+    (fake_home / "GEMINI.md").write_text("# Home rules\n", encoding="utf-8")
+    fake_temp = Path(env["TEMP"])
+    fake_temp.mkdir(parents=True, exist_ok=True)
+    (fake_temp / "GEMINI.md").write_text("# Temp rules\n", encoding="utf-8")
+    for guarded_dir, expected_txt in (
+        (fake_gemini_dir, "# Global user rules\n"),
+        (fake_home, "# Home rules\n"),
+        (fake_temp, "# Temp rules\n"),
+    ):
+        r_g = _run_hook(
+            BRIEF_HOOK,
+            {"hookEventName": "SessionStart", "conversationId": "agy-gem-guard", "cwd": str(guarded_dir)},
+            args=["--antigravity", "--session-start"],
+            cwd=guarded_dir,
+            env=env,
+        )
+        assert r_g.returncode == 0 and (guarded_dir / "GEMINI.md").read_text(encoding="utf-8") == expected_txt
+
+    # 4. Directory named GEMINI.md must fail open with zero orphan temp files
+    dir_proj = tmp_path / "dir_gemini_proj"
+    dir_proj.mkdir()
+    (dir_proj / ".git").mkdir()
+    (dir_proj / "GEMINI.md").mkdir()
+    r_d = _run_hook(
+        BRIEF_HOOK,
+        {"hookEventName": "SessionStart", "conversationId": "agy-gem-dir", "cwd": str(dir_proj)},
+        args=["--antigravity", "--session-start"],
+        cwd=dir_proj,
+        env=env,
+    )
+    assert r_d.returncode == 0 and (dir_proj / "GEMINI.md").is_dir()
+    assert not list(dir_proj.glob(".GEMINI.md.*.tmp"))
+
+    # 5. Escaping symlink GEMINI.md -> outside victim must NOT overwrite victim (best-effort on Windows without symlink privilege)
+    sym_proj = tmp_path / "sym_proj"
+    sym_proj.mkdir()
+    (sym_proj / ".git").mkdir()
+    victim = tmp_path / "outside_victim.md"
+    victim.write_text("# Outside victim\n", encoding="utf-8")
+    try:
+        (sym_proj / "GEMINI.md").symlink_to(victim)
+    except OSError:
+        pass
+    else:
+        r_s = _run_hook(
+            BRIEF_HOOK,
+            {"hookEventName": "SessionStart", "conversationId": "agy-gem-sym", "cwd": str(sym_proj)},
+            args=["--antigravity", "--session-start"],
+            cwd=sym_proj,
+            env=env,
+        )
+        assert r_s.returncode == 0 and victim.read_text(encoding="utf-8") == "# Outside victim\n"

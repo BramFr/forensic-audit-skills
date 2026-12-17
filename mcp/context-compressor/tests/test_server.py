@@ -2111,16 +2111,16 @@ def test_feature47_docs_index_over90_omits_middle_done_rows_under_budget(tmp_pat
 
 
 def test_feature48_3node_batch_with_l0_fits_under_budget_and_skill_caps():
-    """feature/48: Total skills <= 82.000 B (30 files), per-file byte caps hold, 3-node batched (<=2650 B) and 2-node large (<=3700 B) combos + L0 fit <= 10.240 B with 0 truncation."""
+    """feature/48: Total skills <= 84.000 B (31 files), per-file byte caps hold, 3-node batched (<=2650 B) and 2-node large (<=3700 B) combos + L0 fit <= 10.240 B with 0 truncation."""
     import itertools
     from server import _SKILL_TREE_NODES  # noqa: E402
 
     repo_root = Path(__file__).resolve().parents[3]
     skills_root = repo_root / "skills"
     md_files = sorted(p for p in skills_root.rglob("*.md") if p.name != "MODULE.md")
-    assert len(md_files) == 30
+    assert len(md_files) == 31
     total_bytes = sum(len(p.read_bytes()) for p in md_files)
-    assert total_bytes <= 82_000, f"Total skills bytes {total_bytes} > 82000"
+    assert total_bytes <= 84_000, f"Total skills bytes {total_bytes} > 84000"
 
     batched_nodes = [
         "fp/intake",

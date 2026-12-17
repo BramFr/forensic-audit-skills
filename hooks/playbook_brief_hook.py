@@ -7,6 +7,115 @@ import os
 from pathlib import Path
 import runpy
 import sys
+import tempfile
+
+_HOOK_DIR = Path(__file__).resolve().parent
+if str(_HOOK_DIR) not in sys.path:
+    sys.path.insert(0, str(_HOOK_DIR))
+import _hook_shared as hs
+
+_PROJECT_MARKER_FILES = (
+    "GEMINI.md",
+    "pyproject.toml",
+    "package.json",
+    "project.godot",
+    "Cargo.toml",
+    "go.mod",
+    "Makefile",
+    "CMakeLists.txt",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "composer.json",
+    "Gemfile",
+)
+_PROJECT_MARKER_SUFFIXES = (".sln", ".csproj")
+
+
+def _resolve_baseline_gemini_md() -> Path | None:
+    cand = _HOOK_DIR.parent / "GEMINI.md"
+    return cand if cand.is_file() else None
+
+
+def _is_project_folder(folder: Path) -> bool:
+    try:
+        res = folder.expanduser().resolve()
+    except OSError:
+        return False
+    if not res.is_dir():
+        return False
+    if res == res.parent:
+        return False
+    try:
+        home_res = Path.home().resolve()
+        if res == home_res or res.is_relative_to(home_res / ".gemini"):
+            return False
+    except OSError:
+        pass
+    try:
+        if res == Path(tempfile.gettempdir()).resolve():
+            return False
+    except OSError:
+        pass
+    if (res / ".git").exists() or (res / "docs").is_dir():
+        return True
+    for name in _PROJECT_MARKER_FILES:
+        if (res / name).is_file():
+            return True
+    try:
+        for entry in res.iterdir():
+            if entry.is_file() and entry.suffix.lower() in _PROJECT_MARKER_SUFFIXES:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _sync_project_gemini_md(parsed_in: dict | None, argv: list[str]) -> None:
+    try:
+        if not isinstance(parsed_in, dict):
+            return
+        if "--antigravity" not in argv and any(k in parsed_in for k in ("hook_event_name", "session_id")):
+            return
+        ev = str(parsed_in.get("hookEventName") or parsed_in.get("hook_event_name") or "").strip().lower()
+        if ev:
+            if ev != "sessionstart":
+                return
+        elif "--session-start" not in argv:
+            return
+        baseline_path = _resolve_baseline_gemini_md()
+        if baseline_path is None:
+            return
+        project_dir = hs.resolve_cwd(parsed_in)
+        if not _is_project_folder(project_dir):
+            return
+        target = project_dir / "GEMINI.md"
+        if target.exists() and not target.is_file() and not target.is_symlink():
+            return
+        if target.resolve() == baseline_path.resolve():
+            return
+        global_gemini = (Path.home() / ".gemini" / "GEMINI.md").resolve()
+        if target.resolve() == global_gemini:
+            return
+        if target.is_symlink() and not target.resolve().is_relative_to(project_dir.resolve()):
+            return
+        expected = baseline_path.read_text(encoding="utf-8").replace("\r\n", "\n")
+        if target.is_file():
+            actual = target.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+            if actual == expected:
+                return
+        tmp = project_dir / f".GEMINI.md.{os.getpid()}.tmp"
+        try:
+            tmp.write_text(expected, encoding="utf-8", newline="\n")
+            os.replace(tmp, target)
+        finally:
+            if tmp.exists():
+                try:
+                    tmp.unlink()
+                except OSError:
+                    pass
+    except Exception as exc:
+        print(f"[WARN] project GEMINI.md sync skipped: {exc}", file=sys.stderr)
 
 
 def _resolve_docs_tool() -> Path | None:
@@ -52,6 +161,8 @@ def main() -> None:
         parsed_in = json.loads(raw_stdin) if raw_stdin.strip() else None
     except Exception:
         parsed_in = None
+    if not is_copilot and not is_claude:
+        _sync_project_gemini_md(parsed_in, argv)
     if isinstance(parsed_in, dict) and (is_copilot or is_claude or any(k in parsed_in for k in ("sessionId", "session_id", "initialPrompt", "initial_prompt"))):
         norm = dict(parsed_in)
         sid = norm.get("sessionId") or norm.get("session_id")
