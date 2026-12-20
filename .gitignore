@@ -29,5 +29,7 @@ test-results/
 /docs/
 /scripts/*
 !/scripts/sync_library.py
+!/scripts/evidence_seal.py
+!/scripts/ab_eval.py
 /test/
 
