@@ -1,4 +1,5 @@
 import contextlib
+import gzip
 import hashlib
 import json
 import math
@@ -77,6 +78,10 @@ def _get_sqlite_conn() -> sqlite3.Connection | None:
                 "CREATE TABLE IF NOT EXISTS search_cache ("
                 "norm_query TEXT PRIMARY KEY, output TEXT, fetched_at REAL, expires_at REAL)"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS html_cache ("
+                "norm_url TEXT PRIMARY KEY, sanitized_html BLOB, fetched_at REAL, expires_at REAL)"
+            )
             conn.commit()
             _SQLITE_CONNS[db_path_str] = conn
             return conn
@@ -99,6 +104,8 @@ class _CacheDict(dict):
         if conn is not None:
             with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
                 conn.execute(f"DELETE FROM {self._table}")
+                if self._table == "http_cache":
+                    conn.execute("DELETE FROM html_cache")
                 conn.commit()
 
 
@@ -331,7 +338,7 @@ _D_QUERY_OR_URL = (
 )
 
 _D_FILTER_QUERY = (
-    "Keyword filter for http(s) URLs (or inline 'https://... <keywords>'). Pass on long pages, catalogs or PDFs (<10 KB) to filter sections by matching terms, with 'site:<domain>' fallback on 0 matches."
+    "Keyword filter or 1+ regexes: re:/pat/ or re:/pat1/ | re:/pat2/ (<=10 KB; scans href/mailto/tel/JSON-LD/DOM; site: fallback on 0 hits)."
 )
 
 _D_INCLUDE_CODE = (
@@ -664,9 +671,17 @@ def _split_url_and_filter(
         parts = stripped.split(None, 1)
         url_part = parts[0]
         inline_filter = parts[1].strip() if len(parts) > 1 else ""
-        combined = " ".join(
-            f for f in (inline_filter, explicit_filter) if f
-        ).strip()
+        if (
+            inline_filter
+            and explicit_filter
+            and _parse_regex_queries(inline_filter) is not None
+            and _parse_regex_queries(explicit_filter) is not None
+        ):
+            combined = f"{inline_filter} | {explicit_filter}"
+        else:
+            combined = " ".join(
+                f for f in (inline_filter, explicit_filter) if f
+            ).strip()
         return url_part, (combined or None)
     return stripped, (explicit_filter or None)
 
@@ -808,6 +823,9 @@ def _normalize_cache_url(url: str) -> str:
 
 def _normalize_filter_key(filter_query: str | None) -> str:
     """Normalize filter_query into sorted unique lowercase tokens for order-independent cache keys."""
+    rqs = _parse_regex_queries(filter_query)
+    if rqs is not None:
+        return "re:" + "|".join(f"{fl}:{pat}" for fl, pat in rqs)
     tokens = [
         t
         for t in re.split(r"\W+", (filter_query or "").lower())
@@ -1678,6 +1696,7 @@ def _apply_content_filter(
     max_blocks: int = 40,
     max_headings: int = 25,
     max_bytes: int | None = None,
+    skip_site_fallback: bool = False,
 ) -> str:
     """Filter Markdown blocks by query within max_bytes and track session deltas."""
     raw_terms = [
@@ -1784,6 +1803,11 @@ def _apply_content_filter(
     domain = parsed.netloc.lower()
     if domain.startswith("www."):
         domain = domain[4:]
+    if skip_site_fallback:
+        fallback_block = (
+            f"## Filtered Matches for `{filter_query}` (0 direct matches on page; escalating)"
+        )
+        return f"{toc}{fallback_block}"
     site_fallback = (
         _search_duckduckgo(f"site:{domain} {filter_query}")
         if domain
@@ -1797,6 +1821,337 @@ def _apply_content_filter(
     if summary_excerpt:
         return f"{toc}{fallback_block}\n\n---\n\n{summary_excerpt}"
     return f"{toc}{fallback_block}"
+
+
+_REGEX_PIPE_SPLIT_RE = re.compile(r"\s+\|\s+(?=(?:re|regex):)", re.IGNORECASE)
+_MAX_HTML_CHARS = 512 * 1024
+_MAX_REGEX_LEN = 200
+_MAX_REGEX_MATCHES = 40
+
+
+def _remove_preserving_tail(node: Any) -> None:
+    parent = node.getparent()
+    if parent is None:
+        return
+    tail = node.tail
+    if tail:
+        prev = node.getprevious()
+        if prev is not None:
+            prev.tail = (prev.tail or "") + tail
+        else:
+            parent.text = (parent.text or "") + tail
+    parent.remove(node)
+
+
+def _sanitize_html_blob(html_text: str) -> bytes:
+    """Strip noise via lxml DOM (keeping JSON-LD, __NEXT_DATA__ & .tail text) and gzip."""
+    if not html_text:
+        return b""
+    cleaned_in = re.sub(
+        r"^\ufeff?(?:\s*<\?xml[^?]*\?>\s*)?", "", html_text, flags=re.IGNORECASE
+    )
+    try:
+        from lxml import etree, html as lxml_html
+        tree = lxml_html.fromstring(cleaned_in)
+        for bad in tree.xpath("//style | //svg | //noscript | //template | //comment()"):
+            _remove_preserving_tail(bad)
+        for sc in tree.xpath("//script"):
+            st = (sc.get("type") or "").split(";", 1)[0].strip().lower()
+            if st != "application/ld+json" and (sc.get("id") or "").strip() != "__NEXT_DATA__":
+                _remove_preserving_tail(sc)
+        cleaned = etree.tostring(tree, encoding="unicode", method="html")
+        if len(cleaned) > _MAX_HTML_CHARS:
+            cleaned = cleaned[:_MAX_HTML_CHARS]
+        return gzip.compress(cleaned.encode("utf-8"), compresslevel=6)
+    except Exception:
+        return b""
+
+
+def _load_html_blob(blob: bytes | None) -> str:
+    if not blob:
+        return ""
+    try:
+        return gzip.decompress(bytes(blob)).decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+
+def _parse_regex_queries(filter_query: str | None) -> list[tuple[str, str]] | None:
+    """Parse 1+ regex specs: re:/pat/[im], regex:pat, or 're:/p1/ | re:/p2/'."""
+    if not filter_query:
+        return None
+    raw = filter_query.strip()
+    if not raw.lower().startswith(("re:", "regex:")):
+        return None
+    out: list[tuple[str, str]] = []
+    for part in _REGEX_PIPE_SPLIT_RE.split(raw):
+        p = part.strip()
+        low = p.lower()
+        if low.startswith("re:/"):
+            end = p.rfind("/")
+            if end <= 4:
+                return None
+            pat, flags = p[4:end], p[end + 1:]
+            if not pat or not re.fullmatch(r"[im]*", flags) or re.search(r"(?<!\\)/", pat):
+                return None
+            out.append((flags, pat))
+        elif low.startswith(("re:", "regex:")):
+            pat = p.split(":", 1)[1].strip()
+            if not pat:
+                return None
+            out.append(("i", pat))
+        else:
+            return None
+    return out or None
+
+
+def _is_unsafe_regex(pattern: str) -> bool:
+    if len(re.findall(r"(?<!\\)(?:[+*]|\{\d+,?\d*\})", pattern)) > 8:
+        return True
+    # Block numbered/named backreferences and repeated unbounded wildcards.
+    if re.search(r"(?<!\\)(?:\\\\)*\\[1-9]|\(\?P=[A-Za-z_]\w*\)", pattern):
+        return True
+    unbounded_atom = (
+        r"(?:(?<!\\)(?:\\\\)*\.|\[(?:\\s\\S|\\S\\s|\\w\\W|\\W\\w|\\d\\D|\\D\\d)\])"
+        r"(?:[*+]|\{\d+,\})"
+    )
+    if re.search(rf"{unbounded_atom}.*{unbounded_atom}", pattern, re.DOTALL):
+        return True
+    if re.search(r"\{[0-9]{3,}", pattern):
+        return True
+    stack: list[list[bool]] = []
+    in_cls = False
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "[" and not in_cls:
+            in_cls = True
+        elif ch == "]" and in_cls:
+            in_cls = False
+        elif not in_cls:
+            if ch == "(":
+                stack.append([False, False])
+            elif ch == "|" and stack:
+                stack[-1][1] = True
+            elif ch == ")" and stack:
+                has_q, has_alt = stack.pop()
+                j = i + 1
+                is_q = j < n and (
+                    pattern[j] in ("+", "*")
+                    or (pattern[j] == "{" and bool(re.match(r"\{\d+(?:,\d*)?\}", pattern[j:])))
+                )
+                if is_q and (has_q or has_alt):
+                    return True
+                if stack:
+                    if has_q or is_q:
+                        stack[-1][0] = True
+                    if has_alt:
+                        stack[-1][1] = True
+            elif ch in ("+", "*") and stack:
+                stack[-1][0] = True
+            elif ch == "{" and stack and re.match(r"\{\d+(?:,\d*)?\}", pattern[i:]):
+                stack[-1][0] = True
+        i += 1
+    return False
+
+
+def _esc_dsv_rx(val: str) -> str:
+    return " ".join(str(val or "").replace("\r", " ").replace("\n", " ").split()).replace(
+        "\\", "\\\\"
+    ).replace("|", r"\|")
+
+
+def _strip_trailing_odd_backslashes(text: str) -> str:
+    n_bs = len(text) - len(text.rstrip("\\"))
+    return text[:-1] if n_bs % 2 == 1 else text
+
+
+def _format_rx_rows(
+    rows: list[tuple[str, str, str]], url: str, label: str, max_bytes: int | None = None
+) -> str:
+    deduped: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for kind, val, ctx in rows:
+        nv = " ".join(val.split())[:240]
+        if not nv or (kind.lower(), nv.lower()) in seen:
+            continue
+        seen.add((kind.lower(), nv.lower()))
+        deduped.append((kind, nv, ctx[:120]))
+        if len(deduped) >= _MAX_REGEX_MATCHES:
+            break
+    if not deduped:
+        return ""
+    eff_max = max_bytes if max_bytes is not None else 10_000
+    hdr_probe = (
+        f"# Source: {url}\n"
+        f"## Extracted ({len(deduped)} of {len(deduped)} matches for `{label}`)\n"
+        "#schema:kind|value|context"
+    )
+    used = len(hdr_probe.encode("utf-8"))
+    lines: list[str] = []
+    for kind, val, ctx in deduped:
+        ln = f"{_esc_dsv_rx(kind)}|{_esc_dsv_rx(val)}|{_esc_dsv_rx(ctx)}"
+        rb = len(ln.encode("utf-8")) + 1
+        if used + rb > eff_max:
+            if not lines:
+                avail = max(0, eff_max - used - 1)
+                if avail > 0:
+                    cut = ln.encode("utf-8")[:avail].decode("utf-8", errors="ignore")
+                    trimmed = _strip_trailing_odd_backslashes(cut)
+                    if trimmed:
+                        lines.append(trimmed)
+            break
+        lines.append(ln)
+        used += rb
+    if not lines:
+        return f"# Source: {url}\n## Extracted (0 of {len(deduped)} shown; budget too small)"
+    cnt = f"{len(lines)}" if len(lines) == len(deduped) else f"{len(lines)} of {len(deduped)}"
+    return (
+        f"# Source: {url}\n## Extracted ({cnt} matches for `{label}`)\n"
+        "#schema:kind|value|context\n" + "\n".join(lines)
+    )
+
+
+def _extract_regex_from_html(
+    html_text: str,
+    url: str,
+    regex_specs: list[tuple[str, str]],
+    label: str,
+    max_bytes: int | None = None,
+) -> str:
+    if not html_text:
+        return f"ERROR: No HTML snapshot cached for '{url}' to run regex '{label}'."
+    try:
+        from lxml import html as lxml_html
+        tree = lxml_html.fromstring(html_text)
+    except Exception as exc:
+        return f"ERROR: Failed to parse HTML for '{url}': {exc}"
+    compiled: list[re.Pattern[str]] = []
+    for flags, pat in regex_specs:
+        if len(pat) > _MAX_REGEX_LEN or _is_unsafe_regex(pat):
+            return f"ERROR: Unsafe or oversized regex in '{label}'."
+        re_flags = 0 if flags else re.IGNORECASE
+        if "i" in flags:
+            re_flags |= re.IGNORECASE
+        if "m" in flags:
+            re_flags |= re.MULTILINE
+        try:
+            compiled.append(re.compile(pat, re_flags))
+        except re.error as exc:
+            return f"ERROR: Invalid regex '{pat}': {exc}"
+
+    rows: list[tuple[str, str, str]] = []
+    for elem in tree.xpath("//*[@href or @content or @aria-label or @title]"):
+        for attr in ("href", "content", "aria-label", "title"):
+            val = elem.get(attr)
+            if not val:
+                continue
+            dec = unquote(val) if attr == "href" else val
+            low_d = dec.lstrip().lower()
+            kind = "attr:mailto" if low_d.startswith("mailto:") else (
+                "attr:tel" if low_d.startswith("tel:") else f"attr:{attr}"
+            )
+            lbl = " ".join((elem.text_content() or "").split())[:90]
+            for rx in compiled:
+                for m in rx.finditer(dec):
+                    rows.append((kind, m.group(0).strip(), lbl or dec[:90]))
+    script_nodes = tree.xpath(
+        "//script[contains(translate(@type,'ABCDEFGHIJKLMNOPQRSTUVWXYZ',"
+        "'abcdefghijklmnopqrstuvwxyz'),'application/ld+json') or @id='__NEXT_DATA__']"
+    )
+    for node in script_nodes:
+        raw = (node.text or node.text_content() or "").strip()
+        for rx in compiled:
+            for m in rx.finditer(raw):
+                rows.append(("jsonld", m.group(0).strip(), raw[max(0, m.start() - 25):m.end() + 35]))
+    # Remove scripts before body text scan to avoid duplicate jsonld/text hits.
+    for sc in tree.xpath("//script"):
+        _remove_preserving_tail(sc)
+    for node in tree.xpath("//title | //body"):
+        for raw_ln in (node.text_content() or "").splitlines():
+            ln = " ".join(raw_ln.split())
+            if not ln:
+                continue
+            for rx in compiled:
+                for m in rx.finditer(ln):
+                    rows.append(("text", m.group(0).strip(), ln[:100]))
+    out = _format_rx_rows(rows, url, label, max_bytes=max_bytes)
+    return out or f"# Source: {url}\n## Extracted (0 matches for `{label}`)"
+
+
+def _auto_escalate_terms_from_html(
+    html_text: str, url: str, query: str, max_bytes: int | None = None
+) -> str:
+    """Tiny 0-hit fallback: scan href/meta/JSON-LD/footer/nav/hydration for plain query terms."""
+    terms = [t for t in re.split(r"\W+", query.lower()) if len(t) >= 2 and t not in _STOPWORDS]
+    if not html_text or not terms:
+        return ""
+    try:
+        from lxml import html as lxml_html
+        tree = lxml_html.fromstring(html_text)
+    except Exception:
+        return ""
+    rows: list[tuple[str, str, str]] = []
+    for elem in tree.xpath("//*[@href or @content or @aria-label or @title]"):
+        for attr in ("href", "content", "aria-label", "title"):
+            val = elem.get(attr)
+            if not val:
+                continue
+            dec = unquote(val) if attr == "href" else val
+            if any(t in dec.lower() for t in terms):
+                lbl = " ".join((elem.text_content() or "").split())[:60]
+                rows.append((f"attr:{attr}", dec[:160], lbl))
+    for node in tree.xpath(
+        "//footer | //header | //address | //nav | "
+        "//script[contains(translate(@type,'ABCDEFGHIJKLMNOPQRSTUVWXYZ',"
+        "'abcdefghijklmnopqrstuvwxyz'),'application/ld+json') or @id='__NEXT_DATA__']"
+    ):
+        for raw_ln in (node.text_content() or "").splitlines():
+            ln = " ".join(raw_ln.split())
+            if ln and any(t in ln.lower() for t in terms):
+                rows.append(("dom", ln[:180], ""))
+    return _format_rx_rows(rows, url, f"auto-escalation: {query}", max_bytes=max_bytes)
+
+
+def _load_html_snapshot(conn: sqlite3.Connection | None, norm_url: str) -> tuple[str, float]:
+    """Load decompressed sanitized HTML snapshot and expires_at from html_cache."""
+    if conn is None or not norm_url:
+        return "", 0.0
+    row = None
+    with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
+        cur = conn.execute(
+            "SELECT sanitized_html, expires_at FROM html_cache WHERE norm_url = ?",
+            (norm_url,),
+        )
+        row = cur.fetchone()
+    if row is None or not row[0]:
+        return "", 0.0
+    return _load_html_blob(row[0]), float(row[1] or 0.0)
+
+
+def _save_html_snapshot(
+    conn: sqlite3.Connection | None,
+    norm_url: str,
+    html_text: str,
+    now: float,
+    expires_at: float,
+    allow_store: bool,
+) -> None:
+    if not allow_store or conn is None or not norm_url or not html_text:
+        return
+    blob = _sanitize_html_blob(html_text)
+    if not blob:
+        return
+    with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
+        conn.execute(
+            "INSERT OR REPLACE INTO html_cache "
+            "(norm_url, sanitized_html, fetched_at, expires_at) VALUES (?, ?, ?, ?)",
+            (norm_url, blob, now, expires_at),
+        )
+        conn.commit()
 
 
 def _fetch_url_as_markdown_uncached(
@@ -1835,9 +2190,43 @@ def _fetch_url_as_markdown_uncached(
             )
             cached_row = cur.fetchone()
 
-    def _finalize_body(raw_body: str) -> str:
+    if filter_query and not raw and filter_query.lstrip().lower().startswith(("re:", "regex:")):
+        if _parse_regex_queries(filter_query) is None:
+            return f"ERROR: Invalid regex syntax in '{filter_query}'."
+    parsed_regexes = _parse_regex_queries(filter_query) if not raw else None
+    cached_html, cached_html_exp = _load_html_snapshot(conn, norm_url)
+    with evidence_cache.CACHE_LOCK:
+        skip_mem_flag = (norm_url, code_int) in _SKIP_MEM_CACHE
+    if (
+        parsed_regexes
+        and cached_html
+        and not skip_mem_flag
+        and now <= cached_html_exp
+        and (cached_row is None or not cached_row[0] or not _is_paywall_or_stub_text(str(cached_row[0])))
+    ):
+        rx_out = _extract_regex_from_html(
+            cached_html, url, parsed_regexes, filter_query or "", max_bytes=max_bytes
+        )
+        return _screen_live_markdown(rx_out)
+
+    def _finalize_body(
+        raw_body: str, html_snap: str = "", allow_stale_html: bool = False
+    ) -> str:
         if raw:
             return raw_body
+        fresh_cached_html = (
+            cached_html
+            if cached_html and (allow_stale_html or now <= cached_html_exp)
+            else ""
+        )
+        active_html = html_snap or fresh_cached_html
+        if parsed_regexes:
+            if not active_html:
+                return f"ERROR: No fresh HTML snapshot available for '{url}' to run regex '{filter_query}'."
+            rx_out = _extract_regex_from_html(
+                active_html, url, parsed_regexes, filter_query or "", max_bytes=max_bytes
+            )
+            return _screen_live_markdown(rx_out)
         body_out = raw_body
         active_fq = filter_query
         if (
@@ -1864,7 +2253,23 @@ def _fetch_url_as_markdown_uncached(
                 max_blocks=max_blocks,
                 max_headings=max_headings,
                 max_bytes=content_budget,
+                skip_site_fallback=bool(active_html),
             )
+            if active_html and "(0 direct matches on page; escalating)" in body_out:
+                esc_out = _auto_escalate_terms_from_html(
+                    active_html, url, active_fq, max_bytes=content_budget
+                )
+                if esc_out:
+                    return _screen_live_markdown(esc_out)
+                body_out = _apply_content_filter(
+                    raw_body,
+                    url,
+                    active_fq,
+                    max_blocks=max_blocks,
+                    max_headings=max_headings,
+                    max_bytes=content_budget,
+                    skip_site_fallback=False,
+                )
         cand_footer = (
             evidence_cache.build_quote_footer(raw_body, active_fq, visible_text=body_out, budget=max_bytes)
             if active_fq
@@ -1905,8 +2310,19 @@ def _fetch_url_as_markdown_uncached(
     allow_store, next_expires = _parse_cache_control(
         getattr(response, "headers", None), now, url_ttl
     )
+
+    def _delete_html_snapshot() -> None:
+        if conn is not None and norm_url:
+            with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
+                conn.execute("DELETE FROM html_cache WHERE norm_url = ?", (norm_url,))
+                conn.commit()
+
+    if not allow_store:
+        _delete_html_snapshot()
+        cached_html = ""
     if getattr(response, "status_code", 200) == 304 and cached_row is not None and cached_row[0]:
         if _is_paywall_or_stub_text(str(cached_row[0])):
+            _delete_html_snapshot()
             return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
         if conn is not None and norm_url and allow_store:
             with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
@@ -1915,13 +2331,18 @@ def _fetch_url_as_markdown_uncached(
                     "WHERE norm_url = ? AND include_code = ?",
                     (now, next_expires, norm_url, code_int),
                 )
+                conn.execute(
+                    "UPDATE html_cache SET fetched_at = ?, expires_at = ? "
+                    "WHERE norm_url = ?",
+                    (now, next_expires, norm_url),
+                )
                 conn.commit()
         with evidence_cache.CACHE_LOCK:
             if not allow_store or next_expires <= now:
                 _SKIP_MEM_CACHE.add((norm_url, code_int))
             else:
                 _SKIP_MEM_CACHE.discard((norm_url, code_int))
-        return _finalize_body(str(cached_row[0]))
+        return _finalize_body(str(cached_row[0]), allow_stale_html=allow_store)
 
     def _save_to_sqlite(raw_md: str) -> None:
         with evidence_cache.CACHE_LOCK:
@@ -1930,6 +2351,7 @@ def _fetch_url_as_markdown_uncached(
             else:
                 _SKIP_MEM_CACHE.discard((norm_url, code_int))
         if not allow_store:
+            _delete_html_snapshot()
             return
         if conn is None or not norm_url or not raw_md or raw_md.startswith("ERROR:"):
             return
@@ -1985,7 +2407,9 @@ def _fetch_url_as_markdown_uncached(
             if not body_out:
                 body_out = md_text.strip()
             if _is_paywall_or_stub_text(body_out):
+                _delete_html_snapshot()
                 return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
+            _delete_html_snapshot()
             _save_to_sqlite(body_out)
             return _finalize_body(body_out)
 
@@ -2000,18 +2424,22 @@ def _fetch_url_as_markdown_uncached(
             if not body_out:
                 body_out = response.text
             if _is_paywall_or_stub_text(body_out):
+                _delete_html_snapshot()
                 return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
+            _delete_html_snapshot()
             _save_to_sqlite(body_out)
             return _finalize_body(body_out)
 
-        raw_html_len = len(response.text)
+        raw_html = response.text
+        raw_html_len = len(raw_html)
         md_body = _html_to_markdown(
-            response.text,
+            raw_html,
             url,
             filter_query=filter_query,
             include_code=include_code,
         )
         if md_body and _is_paywall_or_stub_text(md_body, raw_len=raw_html_len):
+            _delete_html_snapshot()
             return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
         if not md_body:
             try:
@@ -2021,6 +2449,7 @@ def _fetch_url_as_markdown_uncached(
             if rendered_html and not _is_antibot_or_error_page(
                 200, rendered_html, url
             ):
+                raw_html = rendered_html
                 raw_html_len = len(rendered_html)
                 md_body = _html_to_markdown(
                     rendered_html,
@@ -2029,15 +2458,36 @@ def _fetch_url_as_markdown_uncached(
                     include_code=include_code,
                 )
 
+        if md_body and _is_paywall_or_stub_text(md_body, raw_len=raw_html_len):
+            _delete_html_snapshot()
+            return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
+        san_html = ""
+        if raw_html and not _is_antibot_or_error_page(200, raw_html, final_url):
+            san_blob = _sanitize_html_blob(raw_html)
+            san_html = _load_html_blob(san_blob)
+            if allow_store and san_blob and conn is not None and norm_url and md_body:
+                with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
+                    conn.execute(
+                        "INSERT OR REPLACE INTO html_cache "
+                        "(norm_url, sanitized_html, fetched_at, expires_at) VALUES (?, ?, ?, ?)",
+                        (norm_url, san_blob, now, next_expires),
+                    )
+                    conn.commit()
+        if parsed_regexes and raw_html and not _is_antibot_or_error_page(200, raw_html, final_url):
+            rx_out = _extract_regex_from_html(
+                san_html, url, parsed_regexes, filter_query or "", max_bytes=max_bytes
+            )
+            if md_body:
+                _save_to_sqlite(md_body)
+            return _screen_live_markdown(rx_out)
+
         if not md_body:
             return (
                 f"ERROR: Could not extract readable content from '{url}' "
                 "(page may require JavaScript or have no main article text)."
             )
-        if _is_paywall_or_stub_text(md_body, raw_len=raw_html_len):
-            return f"ERROR: Paywall or gated toolbar stub at '{url}' — try open primary counterpart."
         _save_to_sqlite(md_body)
-        return _finalize_body(md_body)
+        return _finalize_body(md_body, html_snap=san_html)
 
 
 def _fetch_url_as_markdown(
@@ -2459,6 +2909,8 @@ def _outline_and_best_section(
         if cached is not None and (budget is None or len(cached.encode("utf-8")) <= budget):
             return cached
         snap = set(_SESSION_SENT_BLOCKS[norm]) if norm in _SESSION_SENT_BLOCKS else None
+        cached_h, cached_h_exp = _load_html_snapshot(_get_sqlite_conn(), norm)
+        fresh_h = cached_h if cached_h and time.time() <= cached_h_exp else ""
         filtered = _apply_content_filter(
             body,
             url,
@@ -2466,7 +2918,22 @@ def _outline_and_best_section(
             max_blocks=15 if content_budget else 40,
             max_headings=15 if content_budget else 25,
             max_bytes=content_budget,
+            skip_site_fallback=bool(fresh_h),
         )
+        if fresh_h and "(0 direct matches on page; escalating)" in filtered:
+            esc = _auto_escalate_terms_from_html(fresh_h, url, query, max_bytes=content_budget)
+            if esc:
+                filtered = esc.split("\n", 1)[1] if esc.startswith("# Source:") and "\n" in esc else esc
+            else:
+                filtered = _apply_content_filter(
+                    body,
+                    url,
+                    query,
+                    max_blocks=15 if content_budget else 40,
+                    max_headings=15 if content_budget else 25,
+                    max_bytes=content_budget,
+                    skip_site_fallback=False,
+                )
         if snap is None:
             _SESSION_SENT_BLOCKS.pop(norm, None)
         else:
@@ -2656,6 +3123,12 @@ def _execute_single_target(
         effective_auto_open = max(1, effective_auto_open)
 
     target, active_filter = _split_url_and_filter(cleaned_raw, filter_query)
+    if (
+        active_filter
+        and active_filter.lstrip().lower().startswith(("re:", "regex:"))
+        and _parse_regex_queries(active_filter) is None
+    ):
+        return f"ERROR: Invalid regex syntax in '{active_filter}'."
     if section:
         ref_url, ref_idx, ref_err = _resolve_section_ref(
             section, target if _is_url(target) else None
@@ -2664,7 +3137,19 @@ def _execute_single_target(
             return ref_err
         return _fetch_section(ref_url, ref_idx, include_code, max_bytes)
     if _is_url(target):
-        if outline_on and not active_filter:
+        is_rx_attempt = bool(
+            active_filter and active_filter.lstrip().lower().startswith(("re:", "regex:"))
+        )
+        if is_rx_attempt:
+            res = _fetch_url_as_markdown(
+                target,
+                filter_query=active_filter,
+                include_code=include_code,
+                max_blocks=max_blocks,
+                max_headings=max_headings,
+                max_bytes=max_bytes,
+            )
+        elif outline_on and not active_filter:
             res = _fetch_outline(target, include_code, max_bytes)
         elif outline_on:
             raw_md = _get_raw_markdown(target, include_code)
@@ -2781,6 +3266,11 @@ def _execute_single_target(
         return prefix_known + ddg_out
 
     open_filter = active_filter or target
+    if open_filter.lstrip().lower().startswith(("re:", "regex:")) and (
+        _parse_regex_queries(open_filter) is None
+    ):
+        return f"ERROR: Invalid regex syntax in '{open_filter}'."
+    is_open_direct = _parse_regex_queries(open_filter) is not None
     opened_sections: list[str] = []
     budget_total = max_bytes if max_bytes is not None else 9200
     min_open_floor = 350 if max_bytes is not None else 1400
@@ -2788,7 +3278,7 @@ def _execute_single_target(
     for cand_url in ranked_urls:
         rem_slots = effective_auto_open - len(opened_sections)
         slot_bytes = max(min_open_floor, rem_open_bytes // max(1, rem_slots))
-        if outline_on:
+        if outline_on and not is_open_direct:
             page_out = _outline_and_best_section(
                 cand_url,
                 open_filter,
