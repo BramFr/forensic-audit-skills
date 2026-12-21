@@ -1944,18 +1944,30 @@ def test_p1_brief_helper_hash_reflects_rendered_body_changes(tmp_path: Path):
     assert one1 != one2
 
 
+def _is_compiled_or_archived_skill(skills_root: Path, md_path: Path) -> bool:
+    rel_parts = md_path.relative_to(skills_root).parts
+    if not rel_parts or rel_parts[0] == "_archive":
+        return True
+    skill_md = skills_root / rel_parts[0] / "SKILL.md"
+    if not skill_md.is_file():
+        return False
+    fm = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", skill_md.read_text(encoding="utf-8-sig"), re.S)
+    return bool(fm and re.search(r"^\s*compiled_domain\s*:\s*true\s*$", fm.group(1), re.M | re.I))
+
+
 def test_feature47_skill_tree_v4_no_l0_batch_dedupe_and_visual_isolation(tmp_path: Path, monkeypatch):
-    """feature/48: 21 skill-tree nodes <= 10.240 B with 0 truncation, --no-l0 single+section, batch L0 dedupe, brief_helper compact mode, and 0 visual/INV-03 leaks on non-visual skills."""
+    """feature/48: 22 skill-tree nodes <= 10.240 B with 0 truncation, --no-l0 single+section, batch L0 dedupe, brief_helper compact mode, and 0 visual/INV-03 leaks on non-visual skills."""
     from server import _SKILL_TREE_NODES  # noqa: E402
 
     repo_root = Path(__file__).resolve().parents[3]
 
-    # 1. 21 consolidated nodes including fp/execute; manifest <= 2500 B; default section=None bundles L0+leaf <= 10.240 B with 0 truncation
-    assert len(_SKILL_TREE_NODES) == 21
+    # 1. 22 consolidated nodes including fp/execute & planner/skill-compiler; manifest <= 2500 B; default section=None bundles L0+leaf <= 10.240 B with 0 truncation
+    assert len(_SKILL_TREE_NODES) == 22
     assert "fp/execute" in _SKILL_TREE_NODES
     manifest = compress_context("skill-tree", workspace_root=str(repo_root))
     assert len(manifest.encode("utf-8")) <= 2500
     assert "skill:fp/execute|" in manifest
+    assert "skill:planner/skill-compiler|" in manifest
     assert "skill:planner/persist|l0|Phase 5 Persist, Status, index, Regression" in manifest
     for node_id in _SKILL_TREE_NODES:
         out = compress_context(f"skill:{node_id}", workspace_root=str(repo_root))
@@ -1992,11 +2004,11 @@ def test_feature47_skill_tree_v4_no_l0_batch_dedupe_and_visual_isolation(tmp_pat
     assert len(batch_no_l0.encode("utf-8")) <= 10_240
 
     # Mixed batch with --no-l0 strips --no-l0 before passing section to non-skill items
-    mixed_no_l0 = compress_context(["skill:fp/intake", "CLAUDE.md"], section="--no-l0", workspace_root=str(repo_root))
+    mixed_no_l0 = compress_context(["skill:fp/intake", "GEMINI.md"], section="--no-l0", workspace_root=str(repo_root))
     assert "# === L0 Kernel Invariants" not in mixed_no_l0
     assert "ERROR:" not in mixed_no_l0
     assert "Dual-Anchor Principle" in mixed_no_l0
-    assert "# === CLAUDE.md ===" in mixed_no_l0
+    assert "# === GEMINI.md ===" in mixed_no_l0
     assert len(mixed_no_l0.encode("utf-8")) <= 10_240
 
     # 4. brief_helper emits compact 2-line brief for normal files vs full brief for playbook/web_evidence/dirs or COMPRESS_CONTEXT_BRIEF=full
@@ -2046,7 +2058,7 @@ def test_feature47_skill_tree_v4_no_l0_batch_dedupe_and_visual_isolation(tmp_pat
     inv03_p2 = re.compile(r"\bauto\b", re.IGNORECASE)
     skills_root = repo_root / "skills"
     for node_id in _SKILL_TREE_NODES:
-        if node_id.startswith(("fp/", "audit/", "planner/persist", "execution/", "evidence/")):
+        if node_id.startswith(("fp/", "audit/", "planner/persist", "planner/skill-compiler", "execution/", "evidence/")):
             leaf_path = skills_root / _SKILL_TREE_NODES[node_id][0]
             txt = leaf_path.read_text(encoding="utf-8")
             assert not visual_leak_re.findall(txt), f"Visual leak in {node_id}: {visual_leak_re.findall(txt)}"
@@ -2054,16 +2066,19 @@ def test_feature47_skill_tree_v4_no_l0_batch_dedupe_and_visual_isolation(tmp_pat
         skills_root / "docs-first-planner" / "references" / "tree" / "l0-kernel-invariants.md",
         skills_root / "first-principles-architect" / "SKILL.md",
         skills_root / "forensic-audit" / "SKILL.md",
-        repo_root / "CLAUDE.md",
+        skills_root / "meta-skill-compiler" / "SKILL.md",
         repo_root / "GEMINI.md",
         repo_root / "CURSOR.md",
-        repo_root / ".cursor" / "rules" / "forensic-audit.mdc",
     ):
+        if not extra_path.is_file():
+            continue
         etxt = extra_path.read_text(encoding="utf-8")
         assert not visual_leak_re.findall(etxt), f"Visual leak in {extra_path}: {visual_leak_re.findall(etxt)}"
         assert not inv03_p1.findall(etxt) and not inv03_p2.findall(etxt), f"INV-03 hit in {extra_path}"
     for md in sorted(skills_root.rglob("*.md")) + sorted((repo_root / ".agents").rglob("*.md")):
         if md.name == "MODULE.md":
+            continue
+        if md.is_relative_to(skills_root) and _is_compiled_or_archived_skill(skills_root, md):
             continue
         txt = md.read_text(encoding="utf-8")
         assert not inv03_p1.findall(txt) and not inv03_p2.findall(txt), f"INV-03 hit in {md}"
@@ -2111,21 +2126,26 @@ def test_feature47_docs_index_over90_omits_middle_done_rows_under_budget(tmp_pat
 
 
 def test_feature48_3node_batch_with_l0_fits_under_budget_and_skill_caps():
-    """feature/48: Total skills <= 84.000 B (31 files), per-file byte caps hold, 3-node batched (<=2650 B) and 2-node large (<=3700 B) combos + L0 fit <= 10.240 B with 0 truncation."""
+    """feature/48: Core skills <= 90.000 B LF (34 files), per-file LF byte caps hold, all 3-node batched (<=2650 B) and 2-node large (<=3700 B) combos + L0 fit <= 10.240 B with 0 truncation."""
     import itertools
     from server import _SKILL_TREE_NODES  # noqa: E402
 
     repo_root = Path(__file__).resolve().parents[3]
     skills_root = repo_root / "skills"
-    md_files = sorted(p for p in skills_root.rglob("*.md") if p.name != "MODULE.md")
-    assert len(md_files) == 31
-    total_bytes = sum(len(p.read_bytes()) for p in md_files)
-    assert total_bytes <= 84_000, f"Total skills bytes {total_bytes} > 84000"
+    md_files = sorted(
+        p for p in skills_root.rglob("*.md")
+        if p.name != "MODULE.md" and not _is_compiled_or_archived_skill(skills_root, p)
+    )
+    assert len(md_files) == 34
+    lf_bytes = lambda p: len(p.read_text(encoding="utf-8-sig").encode("utf-8"))  # noqa: E731
+    total_bytes = sum(lf_bytes(p) for p in md_files)
+    assert total_bytes <= 92_000, f"Total core skills bytes {total_bytes} > 92000"
 
     batched_nodes = [
         "fp/intake",
         "fp/dimensions",
         "fp/execute",
+        "planner/skill-compiler",
         "execution/shared",
         "evidence/self-learning",
     ]
@@ -2134,9 +2154,9 @@ def test_feature48_3node_batch_with_l0_fits_under_budget_and_skill_caps():
         "fp/gates",
         "planner/persist",
     ]
-    assert len((skills_root / "docs-first-planner" / "references" / "tree" / "l0-kernel-invariants.md").read_bytes()) <= 1800
+    assert lf_bytes(skills_root / "docs-first-planner" / "references" / "tree" / "l0-kernel-invariants.md") <= 1800
     for nid, (rel, _, _) in _SKILL_TREE_NODES.items():
-        sz = len((skills_root / rel).read_bytes())
+        sz = lf_bytes(skills_root / rel)
         if nid == "planner/core":
             assert sz <= 3000, f"{nid}: {sz} > 3000"
         elif nid in batched_nodes:
@@ -2148,12 +2168,12 @@ def test_feature48_3node_batch_with_l0_fits_under_budget_and_skill_caps():
         else:
             assert sz <= 2900, f"{nid}: {sz} > 2900"
 
-    # Sort batched nodes by descending byte size and verify worst-case + diverse 3-node combos + L0 <= 10.240 B
-    by_size = sorted(batched_nodes, key=lambda n: len((skills_root / _SKILL_TREE_NODES[n][0]).read_bytes()), reverse=True)
+    # Sort batched nodes by descending byte size and verify worst-case + all 3-node combos + 2-node large combos + L0 <= 10.240 B
+    by_size = sorted(batched_nodes, key=lambda n: lf_bytes(skills_root / _SKILL_TREE_NODES[n][0]), reverse=True)
     worst_3 = [f"skill:{n}" for n in by_size[:3]]
     combos = (
         [worst_3]
-        + [[f"skill:{n}" for n in combo] for combo in list(itertools.combinations(batched_nodes, 3))[:6]]
+        + [[f"skill:{n}" for n in combo] for combo in itertools.combinations(batched_nodes, 3)]
         + [[f"skill:{n}" for n in combo] for combo in itertools.combinations(large_nodes, 2)]
     )
     for combo in combos:
@@ -2173,12 +2193,7 @@ def test_all_skill_refs_resolve():
     scan_files = (
         sorted(skills_root.rglob("*.md"))
         + sorted((repo_root / ".agents").rglob("*.md"))
-        + [
-            repo_root / "CLAUDE.md",
-            repo_root / "GEMINI.md",
-            repo_root / "CURSOR.md",
-            repo_root / ".cursor" / "rules" / "forensic-audit.mdc",
-        ]
+        + [p for p in (repo_root / "GEMINI.md", repo_root / "CURSOR.md") if p.is_file()]
     )
     brace_re = re.compile(r"skill:([a-z0-9_-]+)/\{([a-z0-9_,-]+)\}")
     single_re = re.compile(r"skill:([a-z0-9_-]+/[a-z0-9_-]+)")

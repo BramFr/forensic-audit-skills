@@ -92,7 +92,7 @@ python mcp/context-compressor/server.py skill-tree
 
 ## What's Inside
 
-### 1. Five Core Skills (Progressive Skill-Tree)
+### 1. Six Core Skills (Progressive Skill-Tree)
 
 Each skill provides a compact `SKILL.md` router that loads detailed phase rules on demand via `compress_context` (`skill-tree` / `skill:<node>`) from `references/tree/` leaves (with `first-principles-architect` routing into `docs-first-planner` and `forensic-audit` tree leaves), keeping base context lean.
 
@@ -101,7 +101,8 @@ Each skill provides a compact `SKILL.md` router that loads detailed phase rules 
 | [`forensic-audit`](skills/forensic-audit/SKILL.md) | Audit and fact-check AI outputs in any domain (code, plans, advice, specs, calculations, failures) | Fake green, silent assumptions, unverified claims, guesswork fixes |
 | [`forensic-security-audit`](skills/forensic-security-audit/SKILL.md) | Scoped security review: map attack surface, test safely, prove exploitability, fix, and re-test | Security theater, leaked secrets, weak auth/authz, unsafe AI/agent boundaries |
 | [`forensic-site-audit`](skills/forensic-site-audit/SKILL.md) | Crawl-driven E2E web audit against a live backend with HAR recordings, DB checks, and PNG inspection | Brittle selectors, mocked tests, untested routes, UX & accessibility defects |
-| [`docs-first-planner`](skills/docs-first-planner/SKILL.md) | Risk-tiered (`Tier 0–3`) planning workflow (`Intake -> Research -> Audit -> Grill -> Plan -> Persist`) with [`docs_tool.py`](skills/docs-first-planner/scripts/docs_tool.py) | Vibe coding, duplicate/conflicting plans, lost rationale |
+| [`docs-first-planner`](skills/docs-first-planner/SKILL.md) | Risk-tiered (`Tier 0–3`) planning workflow (`Intake -> 0.5 Skill Check -> Research -> Audit -> Grill -> Plan -> Persist`) with [`docs_tool.py`](skills/docs-first-planner/scripts/docs_tool.py) & [`security_gate.py`](skills/docs-first-planner/scripts/security_gate.py) | Vibe coding, duplicate/conflicting plans, lost rationale |
+| [`meta-skill-compiler`](skills/meta-skill-compiler/SKILL.md) | Rule-of-3 domain-skill compiler (`SKILL.md` + `rubric.md` + `verify.py` + `learnings.md`), `security_gate.py`, cross-client sync, and `audit-skills` sweep (auto-activated at Phase 0.5 of `docs-first-planner`) | Repeated low-quality workflows, unvalidated skills, stale skill sprawl |
 | [`first-principles-architect`](skills/first-principles-architect/SKILL.md) | Domain-neutral 7-dimension (`D1–D7`) intake, systems analysis, and verified build loop without `./docs` tracking | Guessed parameters, hidden side effects, placebo options, leftover scaffolding |
 
 ### 2. Three Isolated Subagents (`.agents/agents/`)
@@ -200,11 +201,12 @@ forensic-audit-skills/
 ├── scripts/
 │   └── sync_library.py         # Library registry validator & pinned upstream sync
 ├── skills/
-│   ├── docs-first-planner/     # Tiered planner skill-tree + docs_tool.py
+│   ├── docs-first-planner/     # Tiered planner skill-tree + docs_tool.py + security_gate.py
 │   ├── first-principles-architect/
 │   ├── forensic-audit/
 │   ├── forensic-security-audit/
-│   └── forensic-site-audit/
+│   ├── forensic-site-audit/
+│   └── meta-skill-compiler/    # Standalone router -> skill:planner/skill-compiler
 ├── tests/                      # Library & verification-gate test suites
 ├── CLAUDE.md                   # Claude harness behavioral guidelines
 ├── CURSOR.md                   # Cursor usage notes
@@ -227,7 +229,7 @@ Run the included validation and test suites locally (after syncing the `uv` envi
 ```bash
 python -B scripts/sync_library.py --check --json
 uv run --directory mcp/context-compressor pytest tests/test_server.py ../../tests/test_sync_library.py ../../tests/test_verification_gate.py -q
-uv run --directory mcp/web-search pytest -o pythonpath=. tests/test_server.py ../../skills/docs-first-planner/tests/test_docs_tool.py -q
+uv run --directory mcp/web-search pytest -o pythonpath=. tests/test_server.py ../../skills/docs-first-planner/tests/ -q
 ```
 
 ---

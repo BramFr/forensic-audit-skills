@@ -1,22 +1,19 @@
-# L1 Execution Handoff, Model Tiering & Waves (`skill:fp/execute`)
+# L1 Execution Handoff & Waves (`skill:fp/execute`)
 
-Load on execution (Phases 8-11 on `./docs/<cat>/NN-slug.md`).
+Phases 8-11 on `./docs/<cat>/NN-slug.md`.
 
-## Model-Tiering & Portability
+## Model-Tiering
+- **Wave 1 (`<=T2`):** `forensic-executor`, `forensic-docs` on `flash`.
+- **Escalation (`T3`/Circuit Breaker):** `forensic-executor` -> `pro` (T3, security, multi-module, 2 fails).
+- **Wave 2:** `blind-mcp-judge` (`pro`) on `>=1` edit & `push`/PR (5-field brief, 0 checklist).
+- **Portability:** AGY `inherit|flash|pro`; Claude `haiku|sonnet|opus`.
 
-- **Wave 1 (`<= T2`):** Route `forensic-executor` & `forensic-docs` to `Model="flash"` for bounded/single-module tasks.
-- **Wave 1 Escalation (`T3`/Circuit Breaker):** `forensic-executor` -> `Model="pro"` on T3 refactors, security fixes, multi-module logic, or after 2 failing `flash` rounds.
-- **Wave 2 Blind Judge:** `blind-mcp-judge` (`Model="pro"`) on `>= 1` non-trivial edit & `push`/PR/delivery (distinct model if possible; pass goals, constraints, artifacts, 0 checklist).
-- **Portability:** Antigravity `inherit|flash|pro`; Claude `haiku|sonnet|opus` ("workhorse" vs "frontier").
-
-## 1. Handoff, Waves & Phase B (`max 3` subagents)
-
-- Batch plan (`section="Decisions,Scope,Approach,Acceptance criteria"`) + `web_evidence/reference/structure/constraints` (pass to subagents; `<= 10`/call). Require `👤` pre-destructive. Edit `Scope In` (`Scope-Lock`; side notes -> `Risks`/`## Candidate (unreviewed)`). Visual leaves iff `Visual_Deliverable = true`.
-- Delegate `>= 2` files / `>= 3` steps + `blind-mcp-judge` on `>= 1` edit/`push`/PR (`.agents/agents/`, `inheritMcp: true, inheritCustomizations: false`; standalone `max 2`: `forensic-executor` -> `blind-mcp-judge`; log `Subagents:`):
-  1. **Wave 1 (`0` overlap):** `forensic-executor` slices (`--signatures` -> `--exact-symbol`/`--raw-lines`), `<= 2` `edit_file` or `1` atomic script (`2-3` if `>= 400` lines/`>= 4` stages) + `1` test/guard. Pre-bundle `<= 1` `library:<cat>/<skill>` leaf (`<= 10,240 B`; `0` `library-tree` turns). `forensic-docs` writes `./docs/` (`<= 3,200 B`/`<= 8,000 B` `--all`).
-  2. **Phase B (`1` turn):** `forensic-docs` syncs `index.md`, `Verification`, `AC [x]`, runs `docs_tool.py modules/index/check/verify --strict/playbook` + `Check:`/`MODULE.md`.
-  3. **Wave 2 (`blind-mcp-judge`, `Model="pro"`, max 1):** Pre-checks first; judge verifies via `search_website`, finds `>= 3` flaws (`4-Axis`, `Premise-Refutation`, `Triple Falsification`, `state_before != state_after`). `PASS` adds `Path C` `🔎` (without native `SubagentStop`, log `PASS` via `hooks/verification_gate_hook.py --subagent-stop` scoped to `conversationId`); `FAIL` max 1 patch.
+## 1. Handoff, Waves & Phase B (`max 3`)
+- Batch plan (`section="Decisions,Scope,Approach,Acceptance criteria"`) + `web_evidence/reference/structure/constraints` (`<=10`/call). `👤` pre-destructive. Edit `Scope In` (`Risks`/`## Candidate (unreviewed)` else); visual iff `Visual_Deliverable=true`.
+- Delegate `>=2` files/`>=3` steps + judge on `>=1` edit/`push`/PR (`.agents/agents/`, `inheritMcp:true, inheritCustomizations:false`; log `Subagents:`):
+  1. **Wave 1 (`0` overlap):** `forensic-executor` slices (`--signatures`/`--exact-symbol`/`--raw-lines`), `<=2` edits or `1` script + `1` test; `<=1` `library:<cat>/<skill>` (`<=10,240B`). `forensic-docs` writes `./docs/` (`<=3.2/8KB`).
+  2. **Phase B:** `forensic-docs` syncs `index.md`, `Verification`, `AC [x]`, runs `docs_tool.py modules/index/check/verify --strict/playbook` + `Check:`/`MODULE.md`.
+  3. **Wave 2 (`blind-mcp-judge`, `pro`, max 1):** Brief: `Subject slug`, `GOAL`, raw `ARTIFACTS`, `CLAIMS TO FALSIFY`, `KNOWN CONSTRAINTS` (Phase 1 role/threat/`>=10` fails pre-read). Returns `1-10` (`FAIL`/`CONDITIONAL PASS`/`PASS`, `TIPS:`, `LESSONS:`, `DO_NOT_USE:`). Only **`PASS`** clears gates (`CONDITIONAL PASS` blocks; `--subagent-stop` per `conversationId`); `FAIL` max 1 patch. **Caller (`Route B`):** skip `none`, screen `POISON_RE` (`evidence_cache.py`), append `LESSONS:` (`YYYY-MM-DD|`) -> `DO_NOT_REPEAT.md`, pipe `DO_NOT_USE:` -> `do_not_use.py append <subject> --stdin`, show `TIPS:` separately.
 
 ## 2. `retro` & Honest Report
-
-Save `SUPPORTS` `Path C` v2 (`EV-ID`) to `## Candidate (unreviewed)` (`playbook/`); propose `skills/**`/`Standing constraints` edits for approval. Outside clean outputs (0 badges), report `Subagents:`, `brief-id:`, check vs scope, `⚙️/📏/🔎/🧮/🧠`, minor flaws, Negative Declaration, `👤`, `retro`.
+Save `SUPPORTS` `Path C` v2 (`EV-ID`) -> `## Candidate (unreviewed)`; propose `skills/**` edits. Clean outputs (0 badges); report `Subagents:`, `brief-id:`, check/scope, `⚙️/📏/🔎/🧮/🧠`, flaws, Negative Declaration, `👤`, `retro`.

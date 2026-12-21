@@ -32,7 +32,9 @@ _EXPLICIT_VERDICT_RE = re.compile(
 _LINE_VERDICT_RE = re.compile(
     r"(?im)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:[*_`]+)?(PASS|FAIL)(?:[*_`]+)?(?:\s*[:—.(]|$)"
 )
-_FAIL_GUARD_RE = re.compile(r"(?im)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:[*_`]+)?FAIL\b")
+_FAIL_GUARD_RE = re.compile(r"(?im)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:[*_`]+)?(?:FAIL|CONDITIONAL(?:[\s_]+)PASS)\b")
+_CONDITIONAL_VERDICT_RE = re.compile(r"(?im)\bverdict(?:\*\*|__|`)?\s*[:=-][^\n]*\bCONDITIONAL(?:[\s_]+)PASS\b")
+_ANY_VERDICT_HDR_RE = re.compile(r"(?im)\bverdict(?:\*\*|__|`)?\s*[:=-]")
 _GH_ROOT_FLAGS = frozenset({"-R", "--repo"})
 _GH_PR_FLAGS = frozenset({"-R", "--repo", "-B", "--base", "-H", "--head", "-b", "--body", "-t", "--title", "-F", "--body-file"})
 _MAX_STATE0_BYTES = 512 * 1024
@@ -708,7 +710,7 @@ def _judge_verdict_is_pass(payload: dict, force_mark: bool, argv: list[str] | No
 
     if isinstance(raw_v := payload.get("verdict"), str) and raw_v.strip():
         v_up = raw_v.strip().strip("`*_").upper()
-        if v_up == "FAIL" or re.match(r"^(?:[*_`]+)?FAIL\b", v_up):
+        if v_up != "PASS":
             return False
 
     cleaned_lines, fence_char, fence_len = [], "", 0
@@ -726,13 +728,15 @@ def _judge_verdict_is_pass(payload: dict, force_mark: bool, argv: list[str] | No
             cleaned_lines.append(ln)
     cleaned_txt = "\n".join(cleaned_lines)
 
-    if _FAIL_GUARD_RE.search(cleaned_txt):
+    if _FAIL_GUARD_RE.search(cleaned_txt) or _CONDITIONAL_VERDICT_RE.search(cleaned_txt):
         return False
     explicit, line_matches = list(_EXPLICIT_VERDICT_RE.finditer(cleaned_txt)), list(_LINE_VERDICT_RE.finditer(cleaned_txt))
     if any(m.group(1).upper() == "FAIL" for m in explicit + line_matches):
         return False
     if explicit:
         return explicit[-1].group(1).upper() == "PASS"
+    if _ANY_VERDICT_HDR_RE.search(cleaned_txt):
+        return False
     return bool(line_matches and line_matches[-1].group(1).upper() == "PASS")
 
 

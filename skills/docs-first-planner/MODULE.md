@@ -7,7 +7,7 @@ status: done
 # skills/docs-first-planner
 
 ## Purpose
-Provides the progressive `docs-first-planner` skill-tree (`SKILL.md` router + `references/tree/` leaves around `l0-kernel-invariants.md`) and the stdlib CLI `skills/docs-first-planner/scripts/docs_tool.py` to manage `./docs/` as a Single Source of Truth: numbering (`next`), compact Active & Recent indexing (`index`, `modules`, `docs/archive/index.md`), schema/evidence/playbook/`INV-03` validation (`check`), SQLite WAL quote verification (`verify`), playbook briefing (`brief`, `playbook`, `plan-search`), and safe archiving/restoration (`sweep [--done-before N] [--keep ID] [--apply]`, `archive-get`, `restore`).
+Provides the progressive `docs-first-planner` skill-tree (`SKILL.md` router + `references/tree/` leaves around `l0-kernel-invariants.md`, including early Phase 0.5/1 `skill:planner/skill-compiler` + `references/skill-blueprint.md`), the stdlib `security_gate.py` skill validator, and the stdlib CLI `skills/docs-first-planner/scripts/docs_tool.py` to manage `./docs/` as a Single Source of Truth: numbering (`next`), compact Active & Recent indexing (`index`, `modules`, `docs/archive/index.md`), schema/evidence/playbook/`INV-03` validation (`check`), SQLite WAL quote verification (`verify`), playbook briefing (`brief`, `playbook`, `plan-search`), and safe archiving/restoration (`sweep [--done-before N] [--keep ID] [--apply]`, `archive-get`, `restore`).
 
 ## Boundaries
 - **Does**: Keeps `docs/index.md` synchronized (full list at `<= 28` active items; Active & Recent window above `28` items keeping `planned`/`in-progress`, `playbook/*`, `Standing constraints` citations, and the newest 2 `done` items per category, plus `docs/archive/index.md` for archived/omitted older `done` items); excludes `MODULE.md` from `INV-03` scans on `skills/`; never archives `web_evidence/` or `playbook/` via `sweep`.
@@ -18,7 +18,8 @@ Provides the progressive `docs-first-planner` skill-tree (`SKILL.md` router + `r
 ```text
 python -B skills/docs-first-planner/scripts/docs_tool.py [--docs PATH]
   {next <cat>|index [--strict]|modules|check [--json] [--fix] [--dry-run]|lookup <q>|verify [--strict] [--judge-pack]|playbook|brief [--hook]|plan-search|sweep [--done-before N] [--keep ID] [--apply]|archive-get <q>|restore <id>}
+python -B skills/docs-first-planner/scripts/security_gate.py <path/to/skills/domain>
 ```
 
 ## Checks
-- `Check: uv run --directory mcp/web-search pytest -o pythonpath=. ../../skills/docs-first-planner/tests/test_docs_tool.py -q --tb=short`
+- `Check: uv run --directory mcp/web-search pytest -o pythonpath=. ../../skills/docs-first-planner/tests/ -q --tb=short`

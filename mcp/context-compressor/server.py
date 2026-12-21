@@ -1693,6 +1693,11 @@ _SKILL_TREE_NODES: dict[str, tuple[str, str, str]] = {
         "l0",
         "Docs-first-planner router Phases 0-5",
     ),
+    "planner/skill-compiler": (
+        "docs-first-planner/references/tree/l1-skill-compiler.md",
+        "l0",
+        "Phase 0.5/1 Rule-of-3 skill compiler, security_gate, audit-skills",
+    ),
     "planner/persist": (
         "docs-first-planner/references/tree/persist-phase5.md",
         "l0",
