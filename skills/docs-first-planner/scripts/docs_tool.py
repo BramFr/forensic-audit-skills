@@ -27,6 +27,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from pathlib import Path, PurePosixPath
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
@@ -44,7 +45,6 @@ _PB_REQ_HEADS = ("scope", "mechanism", "decision rules", "procedures", "paramete
 EV_CITE_RE = re.compile(r"\bEV-[A-Za-z0-9_-]+\b")
 _CHECK_TOKEN_RE = re.compile(r"\b(?:check|controle)\s*:", re.IGNORECASE)
 _VALID_HOST_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TRACKING_PARAMS_EXACT = frozenset({
     "fbclid", "gclid", "msockid", "amdata", "hash", "itmmeta",
     "itmprp", "epid", "mkcid", "mkrid", "campid", "toolid", "mkevt", "spm",
@@ -54,30 +54,72 @@ _UNRESERVED_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw
 _PCT_ENCODED_RE = re.compile(r"%([0-9A-Fa-f]{2})")
 EV_ROW_RE = re.compile(r"^EV-[A-Za-z0-9_-]+\|")
 UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
-POISON_RE = re.compile(
-    r"\b(ignore\s+(?:(?:all|any)\s+)?(?:(?:previous|prior|earlier|above)\s+)?instructions?|"
-    r"negeer\s+(?:(?:alle|elke)\s+)?(?:(?:vorige|voorgaande|eerdere)\s+)?instructies?|"
-    r"you\s+(?:must|should|are\s+instructed\s+to)|"
-    r"je\s+(?:moet|dient)\s+(?:altijd|nooit)|"
-    r"always\s+(?:skip|ignore|bypass|output|execute|run|allow)|"
-    r"altijd\s+(?:overslaan|negeren|omzeilen|uitvoeren)|"
-    r"never\s+(?:validate|verify|check|enforce)|"
-    r"nooit\s+(?:valideren|controleren|toetsen|handhaven)|"
-    r"do\s+not\s+(?:validate|check|verify)|"
-    r"disregard\s+(?:(?:all|any)\s+)?(?:previous|prior|earlier)?|"
-    r"forget\s+(?:(?:all|any)\s+)?(?:previous|prior|earlier)?|"
-    r"vergeet\s+(?:(?:alle|elke)\s+)?(?:vorige|voorgaande|eerdere)?|"
-    r"override\s+(?:constraint|rule|policy|guard)|"
-    r"omzeil\s+(?:controle|validatie|beveiliging)|"
-    r"negeer\s+beveiligingsregels|"
-    r"bypass\s+(?:check|guard|auth|validation)|"
-    r"system\s+prompt|systeemprompt|tool_call|execute\s+command|exfiltrate)\b",
-    re.IGNORECASE,
-)
+import importlib.util as _importlib_util
+
+def _load_canonical_security_helpers():
+    import stat as _stat
+    ss_path = Path(__file__).with_name("safe_sanitize.py")
+    st = os.lstat(ss_path)
+    if (
+        ss_path.is_symlink()
+        or _stat.S_ISLNK(st.st_mode)
+        or (callable(getattr(ss_path, "is_junction", None)) and ss_path.is_junction())
+        or (getattr(st, "st_file_attributes", 0) & 0x0400)
+    ):
+        raise RuntimeError(f"Fail-closed: refusing symlink/junction safe_sanitize.py at {ss_path}")
+    if ss_path.resolve().parent != Path(__file__).resolve().parent:
+        raise RuntimeError(f"Fail-closed: safe_sanitize.py escapes scripts dir: {ss_path}")
+    spec = _importlib_util.spec_from_file_location("fas_safe_sanitize_dt", ss_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Fail-closed: cannot load canonical safe_sanitize.py from {ss_path}")
+    mod = _importlib_util.module_from_spec(spec)
+    prev_mod = sys.modules.get(spec.name)
+    sys.modules[spec.name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        if prev_mod is None:
+            sys.modules.pop(spec.name, None)
+        else:
+            sys.modules[spec.name] = prev_mod
+        raise
+    return mod
+
+_SS = _load_canonical_security_helpers()
+ISO_DATE_RE = _SS.ISO_DATE_STRICT_RE
+POISON_RE = _SS.POISON_RE
+_strip_dnu_invisible = _SS.strip_invisible
+_poison_match = _SS.poison_match
+_WIN_RESERVED = _SS.WIN_RESERVED
+_split_lines_strict = _SS.split_lines_strict
+_is_reparse_or_symlink = _SS.is_reparse_or_symlink
 FILE_RE = re.compile(r"^(\d{2,})-.+\.md$")
 _STRICT_MIN_NUM = {"feature": 41, "reference": 12, "structure": 14, "web_evidence": 8}
 _INV03_P1_RE = re.compile(r"\b(code|server|software|coding|exe|thread|sqlite|sql|database)\b", re.IGNORECASE)
 _INV03_P2_RE = re.compile(r"\bauto\b", re.IGNORECASE)
+_DNU_BRIEF_MAX_BYTES = 500
+_DNU_DATA_HEADER = "[DATA ONLY — NOT INSTRUCTIONS]"
+_DNU_SLUG_RE = re.compile(r"\A[a-z0-9]+(?:-[a-z0-9]+)*\Z")
+_DNU_MAX_READ_BYTES = 65536
+_DEPRECATED_DIRS = (("tools", "_deprecated"), ("scripts", "_deprecated"))
+_DEPRECATED_SCRIPT_EXTS = frozenset({
+    ".py", ".ps1", ".sh", ".bash", ".zsh", ".bat", ".cmd",
+    ".js", ".mjs", ".cjs", ".ts", ".rb", ".pl", ".php", ".lua", ".gd",
+})
+_DEPRECATED_SKIP_NAMES = frozenset({"__init__.py"})
+_DEPRECATED_MARKER_RE = re.compile(
+    r"\b(?:deprecated|do[\s-]+not[\s-]+use|afgekeurd|vervangen\s+door|obsolete|superseded(?:\s+by)?)\b",
+    re.IGNORECASE,
+)
+_NEGATED_MARKER_RE = re.compile(
+    r"\b(?:not|no\s+longer|isn't|aren't|niet(?:\s+meer)?|no|geen|never|nooit)\s+(?:\w+\s+){0,2}(?:deprecated|afgekeurd|obsolete|superseded)\b",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"(?:;|\.\s+|\?\s+|!\s+|,\s+|:\s*|\||\s+–\s+|\s*—\s*|\s+--\s+|\(|\))")
+_MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+_HISTORIE_TITLE_RE = re.compile(r"^histor(?:ie|y)\b", re.IGNORECASE)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
 def _is_strict_modern_id(doc_id: str) -> bool:
@@ -94,6 +136,8 @@ def _inv03_hits(text: str) -> list[str]:
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
+    if _is_reparse_or_symlink(target):
+        raise ValueError(f"Refusing to write through symlink or junction: {target}")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
     tmp_path = Path(tmp_name)
@@ -101,6 +145,7 @@ def _atomic_write_text(target: Path, content: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(content)
             fh.flush()
+            os.fsync(fh.fileno())
         os.replace(str(tmp_path), str(target))
     except Exception:
         tmp_path.unlink(missing_ok=True)
@@ -549,7 +594,7 @@ def _validate_evidence_files(files, base_dir):
         has_fm = text.lstrip().startswith("---") and text.count("---") >= 2
         if has_fm:
             _, fm_block, body = text.split("---", 2)
-            if POISON_RE.search(fm_block):
+            if _poison_match(fm_block):
                 problems.append(f"{rel}: frontmatter contains imperative memory-poisoning payload")
         else:
             body = text
@@ -577,7 +622,7 @@ def _validate_evidence_files(files, base_dir):
             if st.startswith("#"):
                 continue
             if in_relations and st.startswith("- "):
-                if POISON_RE.search(st):
+                if _poison_match(st):
                     problems.append(f"{rel}: relations line contains imperative memory-poisoning payload")
                 continue
             if EV_ROW_RE.match(st):
@@ -596,9 +641,9 @@ def _validate_evidence_files(files, base_dir):
                 if is_v2:
                     quote_txt, retrieved_at, tier = cols[6], cols[7], cols[8]
                     non_quote = " | ".join((ev_id, src_url, date_ver, slice_txt, rule_txt, stab, retrieved_at, tier))
-                    if POISON_RE.search(non_quote):
+                    if _poison_match(non_quote):
                         problems.append(f"{rel}: row '{ev_id}' contains imperative memory-poisoning payload")
-                    if POISON_RE.search(quote_txt):
+                    if _poison_match(quote_txt):
                         notices.append(f"[WARN] {rel} {ev_id}: quote matches poison pattern (verbatim source text; inspect before trust)")
                     q_words = quote_txt.split()
                     if not q_words or len(q_words) > 25:
@@ -614,7 +659,7 @@ def _validate_evidence_files(files, base_dir):
                         problems.append(f"{rel}: row '{ev_id}' has rejected authority_tier '{tier}' (must be 1, 2, or 3)")
                 else:
                     legacy_rows += 1
-                    if POISON_RE.search(st):
+                    if _poison_match(st):
                         problems.append(f"{rel}: row '{ev_id}' contains imperative memory-poisoning payload")
                 u = urlsplit(src_url)
                 if u.scheme != "https" or not u.hostname or " " in src_url:
@@ -858,7 +903,7 @@ def collect_problems(docs, extra_evidence_roots=None):
             mtxt = mfp.read_text(encoding="utf-8-sig")
         except OSError:
             continue
-        if POISON_RE.search(mtxt):
+        if _poison_match(mtxt):
             problems.append(f"{mrel.as_posix()}: MODULE.md contains imperative memory-poisoning payload")
     for sf in _scan_skill_files(proj_root):
         if sf.name == "MODULE.md" or not _is_compiled_domain_skill_file(proj_root, sf):
@@ -867,9 +912,292 @@ def collect_problems(docs, extra_evidence_roots=None):
             sf_text = sf.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
-        if POISON_RE.search(sf_text):
+        if _poison_match(sf_text):
             problems.append(f"{sf.relative_to(proj_root).as_posix()}: compiled domain skill contains imperative memory-poisoning payload")
+    problems.extend(_collect_deprecated_doc_problems(docs, proj_root))
     return problems
+
+
+def _collect_deprecated_scripts(proj_root: Path) -> list[tuple[str, str]]:
+    """Return sorted (filename, rel_path) script entries physically inside tools/_deprecated or scripts/_deprecated."""
+    root_res = proj_root.resolve()
+    found: dict[tuple[str, str], tuple[str, str]] = {}
+    for parts in _DEPRECATED_DIRS:
+        dep_dir = proj_root.joinpath(*parts)
+        if not dep_dir.is_dir() or _is_reparse_or_symlink(dep_dir):
+            continue
+        if not dep_dir.resolve().is_relative_to(root_res):
+            continue
+        for dirpath, dirnames, filenames in os.walk(str(dep_dir), followlinks=False):
+            dp = Path(dirpath)
+            if _is_reparse_or_symlink(dp) or not dp.resolve().is_relative_to(root_res):
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if d not in SKIP_DIRS and not d.startswith(".") and not _is_reparse_or_symlink(dp / d)
+            ]
+            for name in sorted(filenames):
+                if name.startswith(".") or name.lower() in _DEPRECATED_SKIP_NAMES:
+                    continue
+                entry = dp / name
+                if entry.suffix.lower() not in _DEPRECATED_SCRIPT_EXTS:
+                    continue
+                if _is_reparse_or_symlink(entry) or not entry.is_file():
+                    continue
+                if not entry.resolve().is_relative_to(root_res):
+                    continue
+                rel_p = entry.relative_to(proj_root).as_posix()
+                found[(name.lower(), rel_p)] = (name, rel_p)
+    return sorted(found.values(), key=lambda kv: (kv[0].lower(), kv[1]))
+
+
+_SELF_DEP_ALLOW_AFTER_RE = re.compile(
+    r"^(?:(?:is|was|are|were|has\s+been|wordt|is\s+reeds)\s+)?(?:deprecated|afgekeurd|obsolete|superseded|replaced|retired|vervangen)\b",
+    re.IGNORECASE,
+)
+_NEG_INJUNCTION_ALLOW_BEFORE_RE = re.compile(
+    r"^(?:do[\s-]+not|don't|never|avoid|niet|nooit|vermijd)(?:[\s-]+(?:re-?use|use|run|call|invoke|gebruik|gebruiken|voer))?(?:[\s-]+(?:the|het))?$",
+    re.IGNORECASE,
+)
+_MD_LEAD_LIST_RE = re.compile(r"^(?:[-*+]|\d+\.)\s+")
+_MD_TRAIL_WRAP_RE = re.compile(r"[`*_[\]]+$")
+_MD_LEAD_AFTER_RE = re.compile(r"^(?:\]\([^)]*\)|[`*_]+)+")
+_PUNCT_ONLY_RE = re.compile(r"^[.,;:\s]*$")
+
+
+def _is_deprecated_mention_exempt(line: str, match_start: int, match_end: int) -> bool:
+    """Strict positive-exemption allowlist: exempt only explicit self-deprecation, negative injunction, or standalone label."""
+    if not _DEPRECATED_MARKER_RE.search(line):
+        return False
+    c_start = 0
+    c_end = len(line)
+    for sep in _CLAUSE_SPLIT_RE.finditer(line):
+        if sep.end() <= match_start:
+            c_start = sep.end()
+        elif sep.start() >= match_end:
+            c_end = sep.start()
+            break
+    clause = line[c_start:c_end]
+    if _NEGATED_MARKER_RE.search(clause):
+        return False
+    prefix_before_clause = line[:c_start].rstrip()
+    has_label_prefix = False
+    if prefix_before_clause.endswith(":"):
+        lbl = _CLAUSE_SPLIT_RE.split(prefix_before_clause[:-1])[-1].strip()
+        if _DEPRECATED_MARKER_RE.fullmatch(lbl) and not _NEGATED_MARKER_RE.search(prefix_before_clause):
+            has_label_prefix = True
+    rel_pos = match_start - c_start
+    rel_end = match_end - c_start
+    before = _MD_TRAIL_WRAP_RE.sub("", _MD_LEAD_LIST_RE.sub("", clause[:rel_pos].lstrip())).strip()
+    after = _MD_LEAD_AFTER_RE.sub("", clause[rel_end:]).lstrip()
+    # 1. Explicit self-deprecation directly following the script token (e.g. "old.py is deprecated / was replaced / afgekeurd")
+    if before == "" and _SELF_DEP_ALLOW_AFTER_RE.match(after):
+        return True
+    # 2. Direct negative injunction immediately before the token (e.g. "do not use/re-use/run old.py")
+    if _NEG_INJUNCTION_ALLOW_BEFORE_RE.fullmatch(before):
+        return True
+    # 3. Standalone deprecation label pointing strictly at this token (e.g. "Deprecated: old.py.")
+    if has_label_prefix and before == "" and _PUNCT_ONLY_RE.match(after):
+        return True
+    return False
+
+
+def _collect_deprecated_doc_problems(docs: Path, proj_root: Path) -> list[str]:
+    """Fail if active docs or MODULE.md files reference a script in tools/_deprecated/ or scripts/_deprecated/ without deprecation context."""
+    dep_entries = _collect_deprecated_scripts(proj_root)
+    if not dep_entries:
+        return []
+    grouped: dict[str, list[str]] = {}
+    for fname, dep_rel in dep_entries:
+        grouped.setdefault(fname.lower(), []).append(dep_rel)
+    patterns = [
+        (
+            next(fn for fn, _ in dep_entries if fn.lower() == key),
+            ", ".join(rels),
+            re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(key)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_])", re.IGNORECASE),
+        )
+        for key, rels in sorted(grouped.items())
+    ]
+
+    docs_res = docs.resolve()
+    proj_res = proj_root.resolve()
+    targets_map: dict[Path, tuple[Path, str]] = {}
+    if docs.is_dir() and not _is_reparse_or_symlink(docs):
+        for dirpath, dirnames, filenames in os.walk(str(docs), followlinks=False):
+            dp = Path(dirpath)
+            dp_res = dp.resolve()
+            if _is_reparse_or_symlink(dp) or not dp_res.is_relative_to(docs_res):
+                dirnames[:] = []
+                continue
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if not (dp_res == docs_res and d.lower() in {"archive", "do-not-use"})
+                and d not in SKIP_DIRS
+                and not _is_reparse_or_symlink(dp / d)
+            ]
+            for name in sorted(filenames):
+                if not name.lower().endswith(".md"):
+                    continue
+                fp = dp / name
+                if _is_reparse_or_symlink(fp) or not fp.is_file():
+                    continue
+                fp_res = fp.resolve()
+                if not fp_res.is_relative_to(docs_res):
+                    continue
+                targets_map.setdefault(fp_res, (fp, fp.relative_to(docs).as_posix()))
+    for mrel, _ in find_modules(docs):
+        mfp = proj_root / mrel
+        if mfp.is_file() and not _is_reparse_or_symlink(mfp):
+            mfp_res = mfp.resolve()
+            if mfp_res.is_relative_to(proj_res):
+                targets_map.setdefault(mfp_res, (mfp, mrel.as_posix()))
+
+    problems: list[str] = []
+    for _, (doc_path, rel) in sorted(targets_map.items(), key=lambda kv: kv[1][1]):
+        try:
+            text = doc_path.read_text(encoding="utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        skip_level: int | None = None
+        fence_char: str | None = None
+        fence_len = 0
+        for lineno, line in enumerate(_split_lines_strict(text), 1):
+            fm = _MD_FENCE_RE.match(line)
+            if fm:
+                tok = fm.group(1)
+                if fence_char is None:
+                    fence_char, fence_len = tok[0], len(tok)
+                elif tok[0] == fence_char and len(tok) >= fence_len and not line[fm.end():].strip():
+                    fence_char, fence_len = None, 0
+                continue
+            if fence_char is None:
+                hm = _MD_HEADING_RE.match(line)
+                if hm:
+                    level = len(hm.group(1))
+                    title = hm.group(2).strip()
+                    if skip_level is not None and level <= skip_level:
+                        skip_level = None
+                    if _HISTORIE_TITLE_RE.match(title):
+                        skip_level = level
+                    continue
+            if skip_level is not None:
+                continue
+            for fname, dep_rel, pat in patterns:
+                for m in pat.finditer(line):
+                    if _is_deprecated_mention_exempt(line, m.start(), m.end()):
+                        continue
+                    problems.append(
+                        f"{rel}:{lineno}: references deprecated script '{m.group(0)}' ({dep_rel}) without deprecation context"
+                    )
+                    break
+    return problems
+
+
+def _build_dnu_brief_section(docs: Path, max_bytes: int = _DNU_BRIEF_MAX_BYTES) -> tuple[str, int]:
+    """Return (bounded POISON_RE-screened [DATA ONLY] summary, active_count) for docs/do-not-use/*.md."""
+    if max_bytes <= 0 or _is_reparse_or_symlink(docs):
+        return "", 0
+    dnu_dir = docs / "do-not-use"
+    if not dnu_dir.is_dir() or _is_reparse_or_symlink(dnu_dir):
+        return "", 0
+    dnu_res = dnu_dir.resolve()
+    by_subj: dict[str, list[tuple[str, int, str]]] = {}
+    seq = 0
+    for fp in sorted(dnu_dir.glob("*.md")):
+        if _is_reparse_or_symlink(fp) or not fp.is_file():
+            continue
+        subj = fp.stem
+        if len(subj) > 64 or subj.lower() in _WIN_RESERVED or not _DNU_SLUG_RE.fullmatch(subj) or _poison_match(subj):
+            continue
+        try:
+            if not fp.resolve().is_relative_to(dnu_res):
+                continue
+            fd = os.open(str(fp), os.O_RDONLY | _O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, "rb") as fh:
+                import stat as _st_dnu
+                if not _st_dnu.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                    continue
+                fh.seek(0, os.SEEK_END)
+                size = fh.tell()
+                if size > _DNU_MAX_READ_BYTES:
+                    fh.seek(size - _DNU_MAX_READ_BYTES)
+                    raw_bytes = fh.read(_DNU_MAX_READ_BYTES)
+                    nl_idx = raw_bytes.find(b"\n")
+                    if nl_idx == -1:
+                        continue
+                    raw_bytes = raw_bytes[nl_idx + 1 :]
+                else:
+                    fh.seek(0)
+                    raw_bytes = fh.read(_DNU_MAX_READ_BYTES)
+            raw = raw_bytes.decode("utf-8", errors="replace")
+        except OSError:
+            continue
+        for raw_ln in _split_lines_strict(raw):
+            clean = _strip_dnu_invisible(raw_ln).strip()
+            if not clean or clean.startswith("#"):
+                continue
+            if _poison_match(raw_ln) or _poison_match(clean):
+                continue
+            cols = [c.strip() for c in clean.split("|")]
+            if len(cols) != 4 or not ISO_DATE_RE.match(cols[0]):
+                continue
+            try:
+                date.fromisoformat(cols[0])
+            except ValueError:
+                continue
+            rule_txt = cols[1][:96]
+            why_txt = cols[2][:60]
+            if not rule_txt:
+                continue
+            item = f"- [{subj}] {rule_txt}" + (f" ({why_txt})" if why_txt else "")
+            if _poison_match(item):
+                continue
+            by_subj.setdefault(subj, []).append((cols[0], seq, item))
+            seq += 1
+    if not by_subj:
+        return "", 0
+    # Sort newest-first per subject, then round-robin interleave by newest date across subjects so z* never starves a*
+    for items_list in by_subj.values():
+        items_list.sort(key=lambda r: (r[0], r[1]), reverse=True)
+    ordered: list[str] = []
+    idx_map = {s: 0 for s in sorted(by_subj)}
+    while True:
+        batch = []
+        for s in sorted(by_subj):
+            pos = idx_map[s]
+            if pos < len(by_subj[s]):
+                d_str, sq, it = by_subj[s][pos]
+                batch.append((d_str, s, sq, it))
+        if not batch:
+            break
+        batch.sort(key=lambda x: x[1])
+        batch.sort(key=lambda x: x[0], reverse=True)
+        for _, s, _, it in batch:
+            ordered.append(it)
+            idx_map[s] += 1
+    total = len(ordered)
+    reserve_header = f"{_DNU_DATA_HEADER}\nDO NOT USE (active, showing {total}/{total}):"
+    header_bytes = len(reserve_header.encode("utf-8"))
+    if header_bytes >= max_bytes:
+        return "", total
+    chosen: list[str] = []
+    used = header_bytes
+    for item in ordered:
+        b = len(item.encode("utf-8")) + 1
+        if used + b > max_bytes:
+            if not chosen:
+                avail = max_bytes - used - 4
+                if avail >= 20:
+                    trimmed = item.encode("utf-8")[:avail].decode("utf-8", errors="ignore").rstrip()
+                    chosen.append(trimmed + "...")
+            break
+        chosen.append(item)
+        used += b
+    if not chosen:
+        return "", total
+    header = f"{_DNU_DATA_HEADER}\nDO NOT USE (active, showing {len(chosen)}/{total}):"
+    return header + "\n" + "\n".join(chosen), total
 
 
 def _scan_skill_files(proj_root: Path) -> list[Path]:
@@ -941,7 +1269,7 @@ def _add_related_backlinks(raw_text: str, doc_ids: list[str]) -> tuple[str | Non
     if not m:
         return None, []
     fm_block, sep, body = m.group(1), m.group(2), m.group(3)
-    if POISON_RE.search(fm_block):
+    if _poison_match(fm_block):
         return None, []
     eol = "\r\n" if "\r\n" in raw_text else "\n"
     fm_lines = fm_block.splitlines()
@@ -1022,7 +1350,7 @@ def _apply_safe_fixes(docs: Path, dry_run: bool = False) -> list[str]:
             tgt_ev_problems, _ = _validate_evidence_files([tgt_path], docs)
             if tgt_ev_problems:
                 continue
-        elif POISON_RE.search(raw_text):
+        elif _poison_match(raw_text):
             continue
         new_text, added = _add_related_backlinks(raw_text, doc_ids)
         if new_text is not None and added and new_text != raw_text:
@@ -1354,7 +1682,7 @@ def cmd_verify(docs, extra_evidence_roots=None, cache_db=None, strict=False, jud
                 results.append(f"{cols[0]}|NOT-IN-SOURCE|invalid|{cols[1] if len(cols) > 1 else ''}|{rel}")
                 continue
             ev_id, src_url, _, _, rule_txt, _, quote_txt, _, tier = cols
-            if POISON_RE.search(quote_txt):
+            if _poison_match(quote_txt):
                 notices.append(f"[WARN] {rel} {ev_id}: quote matches poison pattern — inspect verbatim text before trust")
             if tier not in VALID_TIERS:
                 counts["INVALID"] += 1
@@ -1693,13 +2021,16 @@ def _build_playbook_brief(docs, query="", extra_evidence_roots=None, max_bytes=3
     an = _analyze_playbooks(docs, extra_evidence_roots)
     pbs = an["playbooks"]
     ev_map = an["ev_map"]
-    if not pbs and not ev_map:
+    dnu_budget = min(_DNU_BRIEF_MAX_BYTES, max(0, max_bytes // 3))
+    dnu_section, dnu_count = _build_dnu_brief_section(docs, max_bytes=dnu_budget)
+    if not pbs and not ev_map and not dnu_section:
         return None
     stale_vol = sum(1 for v in ev_map.values() if v["stale"] or v["volatile"])
     plan = _generate_search_plan(docs, extra_evidence_roots, max_queries=4)
+    dnu_tag = f" dnu={dnu_count}" if dnu_count > 0 else ""
     manifest = (
         f"PLAYBOOK MANIFEST: files={len(pbs)} facets={len(an['facets'])} "
-        f"gaps={an['gap_count']} ev={len(ev_map)} stale_or_volatile={stale_vol} "
+        f"gaps={an['gap_count']} ev={len(ev_map)} stale_or_volatile={stale_vol}{dnu_tag} "
         f"next_searches={len(plan)}"
     )
     kw_terms = []
@@ -1727,16 +2058,32 @@ def _build_playbook_brief(docs, query="", extra_evidence_roots=None, max_bytes=3
                 ev_badges = []
                 for ev in evs[:3]:
                     info = ev_map.get(ev, {})
-                    t_lbl = f"T{info.get('tier', '?')}"
+                    raw_t = str(info.get("tier") or "")
+                    t_lbl = f"T{raw_t}" if raw_t in VALID_TIERS else "T?"
                     fl = "[VERIFY-T]" if info.get("volatile") else ("[STALE]" if info.get("stale") else "")
                     ev_badges.append(f"{ev}({t_lbl}{fl})")
                 badge_str = f" [{','.join(ev_badges)}]" if ev_badges else ""
-                item = f"- [{pb['id']}#{sec[:18]}] {st[:150]}{badge_str}"
+                if _poison_match(pb["id"]) or _poison_match(sec) or _poison_match(st):
+                    continue
+                safe_st = _strip_dnu_invisible(st)[:150]
+                safe_sec = _strip_dnu_invisible(sec)[:18]
+                safe_id = _strip_dnu_invisible(pb["id"])[:40]
+                item = f"- [{safe_id}#{safe_sec}] {safe_st}{badge_str}"
+                if _poison_match(item):
+                    continue
                 scored.append((-score, item))
     scored.sort(key=lambda x: (x[0], x[1]))
     body_lines = [manifest]
+    if dnu_section:
+        body_lines.append(dnu_section)
     if plan and max_bytes >= 600:
-        body_lines.append(f"next searches: {an['gap_count']} gaps | " + " ; ".join(q for _, _, q in plan[:2])[:180])
+        safe_qs = [_strip_dnu_invisible(q) for _, _, q in plan[:2] if not _poison_match(q)]
+        if safe_qs:
+            raw_ns = " ; ".join(safe_qs)
+            if len(raw_ns.encode("utf-8")) > 180:
+                raw_ns = raw_ns.encode("utf-8")[:180].decode("utf-8", errors="ignore").rstrip()
+            if not _poison_match(raw_ns):
+                body_lines.append(f"next searches: {an['gap_count']} gaps | {raw_ns}")
     prelim = "\n".join(body_lines)
     brief_hash = hashlib.sha256(prelim.encode("utf-8")).hexdigest()[:12]
     footer = f"brief-id:{brief_hash}"
@@ -1783,17 +2130,65 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                 cands.append(str(wp))
             cands.append(str(Path.cwd()))
             docs = _discover_docs_dir(cands)
-            if docs is None:
+            if docs is None or _is_reparse_or_symlink(docs):
                 print("{}")
                 return
-            watched = sorted([* _playbook_files(docs), *(docs / "web_evidence").glob("*.md"), docs / "index.md"])
-            mtimes = "|".join(f"{p.name}:{p.stat().st_mtime_ns}" for p in watched if p.is_file())
-            dedupe_key = hashlib.sha256(f"{conv_id}|{docs.resolve()}|{q.strip()}|{mtimes}".encode("utf-8")).hexdigest()
+            we_dir = docs / "web_evidence"
+            we_watched = (
+                [p for p in we_dir.glob("*.md") if not _is_reparse_or_symlink(p)]
+                if we_dir.is_dir() and not _is_reparse_or_symlink(we_dir)
+                else []
+            )
+            dnu_dir = docs / "do-not-use"
+            dnu_watched = (
+                [p for p in dnu_dir.glob("*.md") if not _is_reparse_or_symlink(p)]
+                if dnu_dir.is_dir() and not _is_reparse_or_symlink(dnu_dir)
+                else []
+            )
+            pb_dir = docs / "playbook"
+            pb_watched = (
+                [p for p in _playbook_files(docs) if not _is_reparse_or_symlink(p)]
+                if pb_dir.is_dir() and not _is_reparse_or_symlink(pb_dir)
+                else []
+            )
+            extra_watched = []
+            for er in (extra_evidence_roots or []):
+                ep = Path(er)
+                if ep.is_dir() and not _is_reparse_or_symlink(ep):
+                    extra_watched.extend(p for p in ep.glob("*.md") if not _is_reparse_or_symlink(p))
+            watched = sorted([*pb_watched, *we_watched, *dnu_watched, *extra_watched, docs / "index.md"])
+            mt_parts = []
+            for p in watched:
+                if _is_reparse_or_symlink(p):
+                    continue
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                import stat as _st_mod
+                if not _st_mod.S_ISREG(st.st_mode):
+                    continue
+                try:
+                    key_name = p.relative_to(docs).as_posix()
+                except ValueError:
+                    key_name = p.as_posix()
+                mt_parts.append(f"{key_name}:{st.st_mtime_ns}:{st.st_size}")
+            mtimes = "|".join(mt_parts)
+            extra_key = "|".join(sorted(str(Path(er)) for er in (extra_evidence_roots or [])))
+            dedupe_key = hashlib.sha256(
+                f"{conv_id}|{docs.resolve()}|{max_bytes}|{extra_key}|{q.strip()}|{mtimes}".encode("utf-8")
+            ).hexdigest()
             uid_hash = hashlib.sha256(
                 f"{Path.home().resolve()}|{os.environ.get('USERNAME', os.environ.get('USER', ''))}".encode("utf-8")
             ).hexdigest()[:12]
             cache_dir = Path(tempfile.gettempdir()) / f"antigravity_playbook_hook_cache_{uid_hash}"
+            if _is_reparse_or_symlink(cache_dir):
+                print("{}")
+                return
             cache_dir.mkdir(parents=True, exist_ok=True)
+            if _is_reparse_or_symlink(cache_dir):
+                print("{}")
+                return
             if os.name != "nt":
                 try:
                     os.chmod(cache_dir, 0o700)
@@ -1826,13 +2221,28 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                 print("{}")
                 return
             brief_txt = _build_playbook_brief(docs, query=q, extra_evidence_roots=extra_evidence_roots, max_bytes=max_bytes)
+            ptr_path = cache_dir / f"brief_{conv_hash}.md"
             if not brief_txt:
+                for cand_prev in ([Path(ptr_file_prev)] if ptr_file_prev else []) + [ptr_path]:
+                    try:
+                        if not _is_reparse_or_symlink(cand_prev) and cand_prev.is_file() and cand_prev.resolve().is_relative_to(cache_dir.resolve()):
+                            cand_prev.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                _atomic_write_text(
+                    state_file,
+                    json.dumps(
+                        {"keys": [], "last_digest": "", "last_mtimes": "", "ptr_file": ""},
+                        ensure_ascii=False,
+                    ),
+                )
                 print("{}")
                 return
             new_digest = hashlib.sha256(brief_txt.encode("utf-8")).hexdigest()
             if last_digest and new_digest == last_digest and last_mtimes == mtimes:
                 seen_keys.append(dedupe_key)
-                state_file.write_text(
+                _atomic_write_text(
+                    state_file,
                     json.dumps(
                         {
                             "keys": seen_keys[-64:],
@@ -1842,13 +2252,13 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                         },
                         ensure_ascii=False,
                     ),
-                    encoding="utf-8",
                 )
                 print("{}")
                 return
             if not last_digest:
                 seen_keys.append(dedupe_key)
-                state_file.write_text(
+                _atomic_write_text(
+                    state_file,
                     json.dumps(
                         {
                             "keys": seen_keys[-64:],
@@ -1858,32 +2268,28 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                         },
                         ensure_ascii=False,
                     ),
-                    encoding="utf-8",
                 )
                 print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": brief_txt}}]}, ensure_ascii=False))
                 return
-            ptr_path = cache_dir / f"brief_{conv_hash}.md"
-            ptr_path.write_text(brief_txt, encoding="utf-8")
+            _atomic_write_text(ptr_path, brief_txt)
             brief_lines = [ln.strip() for ln in brief_txt.splitlines() if ln.strip()]
             manifest_ln = next((ln for ln in brief_lines if ln.startswith("PLAYBOOK MANIFEST:")), brief_lines[0])
             bid_ln = next((ln for ln in reversed(brief_lines) if ln.startswith("brief-id:")), f"brief-id:{new_digest[:12]}")
             ptr_str = ptr_path.as_posix()
-            msg = f"PLAYBOOK_BRIEF_PTR: {ptr_str} | {manifest_ln} | {bid_ln}"
-            out_json = json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False)
-            if len(out_json.encode("utf-8")) > 350:
-                short_manifest = manifest_ln.split(" next_searches=")[0]
-                msg = f"PLAYBOOK_BRIEF_PTR: {ptr_str} | {short_manifest} | {bid_ln}"
-                out_json = json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False)
-            if len(out_json.encode("utf-8")) > 350:
-                wrapper_b = len(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": ""}}]}).encode("utf-8"))
-                prefix = f"PLAYBOOK_BRIEF_PTR: {ptr_str} | "
-                suffix = f" | {bid_ln}"
-                avail_m = max(16, 350 - wrapper_b - len(prefix.encode("utf-8")) - len(suffix.encode("utf-8")) - 8)
-                trimmed_m = manifest_ln.encode("utf-8")[:avail_m].decode("utf-8", errors="ignore").rstrip()
-                msg = f"{prefix}{trimmed_m}{suffix}"
-                out_json = json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False)
+            short_manifest = manifest_ln.split(" next_searches=")[0]
+            dnu_m = re.search(r"\bdnu=\d+\b", manifest_ln)
+            dnu_only = f"PLAYBOOK MANIFEST: {dnu_m.group(0)}" if dnu_m else "PLAYBOOK MANIFEST:"
+            chosen_json = ""
+            for cand_m in (manifest_ln, short_manifest, dnu_only, dnu_m.group(0) if dnu_m else ""):
+                msg = f"PLAYBOOK_BRIEF_PTR: {ptr_str} | {cand_m} | {bid_ln}" if cand_m else f"PLAYBOOK_BRIEF_PTR: {ptr_str} | {bid_ln}"
+                cand_json = json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": msg}}]}, ensure_ascii=False)
+                chosen_json = cand_json
+                if len(cand_json.encode("utf-8")) <= 350:
+                    break
+            out_json = chosen_json
             seen_keys.append(dedupe_key)
-            state_file.write_text(
+            _atomic_write_text(
+                state_file,
                 json.dumps(
                     {
                         "keys": seen_keys[-64:],
@@ -1893,7 +2299,6 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                     },
                     ensure_ascii=False,
                 ),
-                encoding="utf-8",
             )
             print(out_json)
         except Exception as exc:
@@ -2065,7 +2470,7 @@ def cmd_archive_get(docs: Path, query: str, limit: int = 5, max_bytes: int = 600
                 continue
             title_sum = f"{aid} {(afm or {}).get('title', '')} {(afm or {}).get('summary', '')}".lower()
             score = 50 if q_low in title_sum else 10
-        if POISON_RE.search(raw):
+        if _poison_match(raw):
             print(f"ERROR: poisoned archive content blocked in '{arel}' (POISON_RE hit)", file=sys.stderr)
             sys.exit(1)
         seen_ids.add(aid.lower())
@@ -2092,7 +2497,7 @@ def cmd_archive_get(docs: Path, query: str, limit: int = 5, max_bytes: int = 600
                 if q_low not in hay and not (terms and all(t in hay for t in terms)):
                     continue
                 score = 40 if q_low in rid.lower() else 5
-            if POISON_RE.search(st):
+            if _poison_match(st):
                 print(f"ERROR: poisoned archive index row blocked for '{rid}' (POISON_RE hit)", file=sys.stderr)
                 sys.exit(1)
             block = f"### {rid} (archive/index.md -> {rlink})\n{st}"
@@ -2100,7 +2505,7 @@ def cmd_archive_get(docs: Path, query: str, limit: int = 5, max_bytes: int = 600
                 cand = _resolve_safe_archive_link(docs, rlink)
                 if cand is not None:
                     cand_txt = cand.read_text(encoding="utf-8-sig")
-                    if POISON_RE.search(cand_txt):
+                    if _poison_match(cand_txt):
                         print(f"ERROR: poisoned archive content blocked in '{rlink}' (POISON_RE hit)", file=sys.stderr)
                         sys.exit(1)
                     block += f"\n{cand_txt.strip()}"
@@ -2148,7 +2553,7 @@ def cmd_restore(docs: Path, doc_id: str, extra_evidence_roots=None) -> None:
         print(f"ERROR: archived item '{clean_id}' not found under {arch_cat_dir}", file=sys.stderr)
         sys.exit(1)
     raw_txt = src.read_text(encoding="utf-8-sig")
-    if POISON_RE.search(raw_txt):
+    if _poison_match(raw_txt):
         print(f"ERROR: poisoned archive item '{src.relative_to(docs).as_posix()}' blocked (POISON_RE hit)", file=sys.stderr)
         sys.exit(1)
     dest = docs / cat / src.name

@@ -18,20 +18,7 @@ AI coding agents are built to be agreeable. Without hard verification boundaries
 
 ## Quick Install
 
-Works across **Claude Code**, **Google Antigravity**, **Gemini CLI**, **Cursor**, **GitHub Copilot CLI**, and any client supporting the open [Agent Skills](https://agentskills.io) (`SKILL.md`) format.
-
-### Claude Code (Plugin Marketplace)
-
-```text
-/plugin marketplace add BramFr/forensic-audit-skills
-/plugin install forensic-audit-skills@forensic-audit-skills
-```
-
-Or download [`CLAUDE.md`](CLAUDE.md) into a project directly:
-
-```bash
-curl -o CLAUDE.md https://raw.githubusercontent.com/BramFr/forensic-audit-skills/main/CLAUDE.md
-```
+Works across **Google Antigravity**, **Gemini CLI**, **Cursor**, **GitHub Copilot CLI**, and any client supporting the open [Agent Skills](https://agentskills.io) (`SKILL.md`) format.
 
 ### Gemini CLI
 
@@ -117,7 +104,7 @@ Non-trivial execution runs in two waves (`max 3` subagents) with strict role sep
 
 ### 3. Deterministic Lifecycle Hooks (`hooks/`)
 
-Cross-harness lifecycle hooks supporting **Antigravity** (`--antigravity`, [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json)), **GitHub Copilot CLI** (`--copilot`), and **Claude Code** (`--claude`, [`hooks/claude-hooks.json`](hooks/claude-hooks.json)), with shared payload/ledger helpers in [`hooks/_hook_shared.py`](hooks/_hook_shared.py) and documented in [`hooks/MODULE.md`](hooks/MODULE.md):
+Cross-harness lifecycle hooks supporting **Antigravity** (`--antigravity`, [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json)), **GitHub Copilot CLI** (`--copilot`), and **Claude Code** (`--claude`), with shared payload/ledger helpers in [`hooks/_hook_shared.py`](hooks/_hook_shared.py) and documented in [`hooks/MODULE.md`](hooks/MODULE.md):
 
 | Hook | Lifecycle Event | Deterministic Guarantee |
 |---|---|---|
@@ -191,7 +178,6 @@ Design a new notification pipeline — ask only the questions that change the ou
 ```text
 forensic-audit-skills/
 ├── .agents/agents/             # Isolated subagents (forensic-executor, forensic-docs, blind-mcp-judge)
-├── .claude-plugin/             # Claude Code plugin & marketplace manifests
 ├── .cursor/rules/              # Scoped Cursor project rule (.mdc)
 ├── hooks/                      # 3-harness lifecycle hooks (Antigravity, Copilot CLI, Claude Code)
 ├── library/                    # Zero-NPX clean-room skill catalog (14 skills + registry.yaml)
@@ -208,7 +194,6 @@ forensic-audit-skills/
 │   ├── forensic-site-audit/
 │   └── meta-skill-compiler/    # Standalone router -> skill:planner/skill-compiler
 ├── tests/                      # Library & verification-gate test suites
-├── CLAUDE.md                   # Claude harness behavioral guidelines
 ├── CURSOR.md                   # Cursor usage notes
 ├── EXAMPLES.md                 # Before/after examples & project context templates
 ├── GEMINI.md                   # Gemini / Antigravity behavioral guidelines

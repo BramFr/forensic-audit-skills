@@ -12,7 +12,7 @@ Provides the progressive `docs-first-planner` skill-tree (`SKILL.md` router + `r
 ## Boundaries
 - **Does**: Keeps `docs/index.md` synchronized (full list at `<= 28` active items; Active & Recent window above `28` items keeping `planned`/`in-progress`, `playbook/*`, `Standing constraints` citations, and the newest 2 `done` items per category, plus `docs/archive/index.md` for archived/omitted older `done` items); excludes `MODULE.md` from `INV-03` scans on `skills/`; never archives `web_evidence/` or `playbook/` via `sweep`.
 - **Does NOT do**: Performs no network requests (`search_website` lives in `mcp/web-search`), modifies no files outside `--apply` / `--fix` / `index` / `modules`, and executes only safe idempotent `related` backlinks and index-table sync on `check --fix`.
-- **May depend on**: Python stdlib (`argparse`, `datetime`, `hashlib`, `json`, `os`, `pathlib`, `re`, `shutil`, `sqlite3`, `subprocess`, `sys`, `tempfile`, `urllib.parse`). **Must not depend on**: `fastmcp`, `pydantic`, `curl_cffi`, `playwright`.
+- **May depend on**: Python stdlib (`argparse`, `datetime`, `hashlib`, `importlib`, `json`, `os`, `pathlib`, `re`, `shutil`, `sqlite3`, `stat`, `subprocess`, `sys`, `tempfile`, `unicodedata`, `urllib.parse`) and sibling `safe_sanitize.py`. **Must not depend on**: `fastmcp`, `pydantic`, `curl_cffi`, `playwright`.
 
 ## Interfaces
 ```text

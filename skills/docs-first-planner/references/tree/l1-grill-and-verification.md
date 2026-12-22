@@ -20,6 +20,7 @@ Keep these routes distinct:
 - **Facts vs. Decisions:** Look up measurable/derivable facts in project files & `./docs/` yourself (never self-grill); ask only `user-only` decisions, trade-offs, conflicts (`Route A / B / C`), and `👤` safety checks.
 - **Dependency-Graph Rounds & Budgets:** Ask only current-frontier questions per round (allow 1-at-a-time on a tough crux). `T0`: `0` Qs; `T1`: `0-2` Qs if ambiguous; `T2`: `0-5` Qs (`1` round); `T3`/conflict: `3-10` Qs in rounds of `3-5` (`1` round of `4-6` if composite).
 - Plain language, **3-5 options (`Hick's Law`)**, `(Recommended)` first + 1-line rationale, `"or tell me to decide"`, **`Route A / B / C`**, **Control Point 2** (`2 pros / 2 cons`). On terminology friction, show a short **scenario-test table** (concrete sentences side by side). Stop at Tier cap (`max 10`); log gaps as `❓` + assumption.
+- **Closing Open Question:** Whenever asking the user questions, end with one open catch-all question (with an open input line/checkbox where supported) asking what information is still missing or what extra context they want to add.
 - **Draft Candidates for Phase 4 Gate:** Surface shared understanding, any proposed `./docs/GLOSSARY.md` term updates (exact term + 1-line plain explanation), and any optional `./docs/adr/NN-slug.md` candidate (only on genuine, hard-to-reverse trade-offs; skip on `T0`/`T1`) for Phase 3.5 verification and the Phase 4 **Plain-Language Confirmation Gate**.
 
 ## Phase 3.5: Verification Loop (Max 3 Iterations)

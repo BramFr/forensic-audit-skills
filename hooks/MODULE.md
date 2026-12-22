@@ -7,7 +7,7 @@ status: done
 # hooks
 
 ## Purpose
-Provides fast lifecycle hooks for Claude Code (`--claude`, plugin manifest in `hooks/claude-hooks.json`), Antigravity (`--antigravity`, manifest in `hooks/antigravity-hooks.json`), and GitHub Copilot CLI (`--copilot`):
+Provides fast lifecycle hooks for Antigravity (`--antigravity`, manifest in `hooks/antigravity-hooks.json`), GitHub Copilot CLI (`--copilot`), and Claude Code (`--claude`):
 - `_hook_shared.py`: shared payload normalization, harness detection, shell-unwrapping, and project-scoped `.harness/state/` ledger helpers (automatically maintains `.harness/.gitignore = "*\n"` and depth-6 directory walk; `14400s` TTL).
 - `playbook_brief_hook.py` (`SessionStart`/`sessionStart`, `PreInvocation`): injects a deduplicated per-session brief via `docs_tool.py brief --hook` (`injectSteps` for Antigravity, `additionalContext` for Copilot, `hookSpecificOutput` for Claude Code), and on Antigravity `SessionStart` idempotently syncs the baseline `GEMINI.md` into detected project folders (never modifying `~/.gemini/GEMINI.md` or non-project directories).
 - `archive_block_hook.py` (`PreToolUse`/`preToolUse`): reuses `_hook_shared.py` to block access to stale `docs/archive/` paths via explicit path fields (`extract_path_strings`) and shell commands (`extract_shell_commands`), never prose/prompt/content fields (`query`, `prompt`, `Content`, `Replacement`).
