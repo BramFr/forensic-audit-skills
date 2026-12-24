@@ -2191,29 +2191,37 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                 return
             if os.name != "nt":
                 try:
+                    if cache_dir.stat().st_uid != os.getuid():
+                        print("{}")
+                        return
                     os.chmod(cache_dir, 0o700)
                 except OSError:
-                    pass
-            conv_hash = hashlib.sha256(conv_id.encode("utf-8")).hexdigest()[:16]
+                    print("{}")
+                    return
+            docs_root_str = str(docs.resolve())
+            conv_hash = hashlib.sha256(f"{conv_id}|{docs_root_str}".encode("utf-8")).hexdigest()[:16]
             state_file = cache_dir / f"{conv_hash}.json"
             seen_keys = []
+            seen_brief_ids = []
             last_digest = ""
             last_mtimes = ""
             ptr_file_prev = ""
             if state_file.is_file():
                 try:
                     raw_state = json.loads(state_file.read_text(encoding="utf-8"))
-                    if isinstance(raw_state, list):
-                        seen_keys = [str(k) for k in raw_state]
-                    elif isinstance(raw_state, dict):
+                    if isinstance(raw_state, dict) and str(raw_state.get("docs_root") or "") == docs_root_str:
                         raw_keys = raw_state.get("keys")
                         if isinstance(raw_keys, list):
                             seen_keys = [str(k) for k in raw_keys]
+                        raw_bids = raw_state.get("seen_brief_ids")
+                        if isinstance(raw_bids, list):
+                            seen_brief_ids = [str(b) for b in raw_bids]
                         last_digest = str(raw_state.get("last_digest") or "")
                         last_mtimes = str(raw_state.get("last_mtimes") or "")
                         ptr_file_prev = str(raw_state.get("ptr_file") or "")
                 except Exception:
                     seen_keys = []
+                    seen_brief_ids = []
                     last_digest = ""
                     last_mtimes = ""
                     ptr_file_prev = ""
@@ -2232,20 +2240,26 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                 _atomic_write_text(
                     state_file,
                     json.dumps(
-                        {"keys": [], "last_digest": "", "last_mtimes": "", "ptr_file": ""},
+                        {"docs_root": docs_root_str, "keys": [], "seen_brief_ids": [], "last_digest": "", "last_mtimes": "", "ptr_file": ""},
                         ensure_ascii=False,
                     ),
                 )
                 print("{}")
                 return
             new_digest = hashlib.sha256(brief_txt.encode("utf-8")).hexdigest()
-            if last_digest and new_digest == last_digest and last_mtimes == mtimes:
+            brief_lines = [ln.strip() for ln in brief_txt.splitlines() if ln.strip()]
+            bid_ln = next((ln for ln in reversed(brief_lines) if ln.startswith("brief-id:")), f"brief-id:{new_digest[:12]}")
+            if (last_digest and new_digest == last_digest) or (bid_ln in seen_brief_ids):
                 seen_keys.append(dedupe_key)
+                if bid_ln not in seen_brief_ids:
+                    seen_brief_ids.append(bid_ln)
                 _atomic_write_text(
                     state_file,
                     json.dumps(
                         {
+                            "docs_root": docs_root_str,
                             "keys": seen_keys[-64:],
+                            "seen_brief_ids": seen_brief_ids[-64:],
                             "last_digest": last_digest,
                             "last_mtimes": mtimes,
                             "ptr_file": ptr_file_prev,
@@ -2255,13 +2269,16 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                 )
                 print("{}")
                 return
+            seen_brief_ids.append(bid_ln)
             if not last_digest:
                 seen_keys.append(dedupe_key)
                 _atomic_write_text(
                     state_file,
                     json.dumps(
                         {
+                            "docs_root": docs_root_str,
                             "keys": seen_keys[-64:],
+                            "seen_brief_ids": seen_brief_ids[-64:],
                             "last_digest": new_digest,
                             "last_mtimes": mtimes,
                             "ptr_file": "",
@@ -2272,9 +2289,7 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                 print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": brief_txt}}]}, ensure_ascii=False))
                 return
             _atomic_write_text(ptr_path, brief_txt)
-            brief_lines = [ln.strip() for ln in brief_txt.splitlines() if ln.strip()]
             manifest_ln = next((ln for ln in brief_lines if ln.startswith("PLAYBOOK MANIFEST:")), brief_lines[0])
-            bid_ln = next((ln for ln in reversed(brief_lines) if ln.startswith("brief-id:")), f"brief-id:{new_digest[:12]}")
             ptr_str = ptr_path.as_posix()
             short_manifest = manifest_ln.split(" next_searches=")[0]
             dnu_m = re.search(r"\bdnu=\d+\b", manifest_ln)
@@ -2292,7 +2307,9 @@ def cmd_brief(docs_arg, query="", extra_evidence_roots=None, max_bytes=3000, hoo
                 state_file,
                 json.dumps(
                     {
+                        "docs_root": docs_root_str,
                         "keys": seen_keys[-64:],
+                        "seen_brief_ids": seen_brief_ids[-64:],
                         "last_digest": new_digest,
                         "last_mtimes": mtimes,
                         "ptr_file": ptr_str,

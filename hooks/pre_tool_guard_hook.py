@@ -16,11 +16,12 @@ import _hook_shared as hs  # noqa: E402
 
 _SAFE_ENV_SUFFIXES = (".example", ".template", ".sample")
 _LARGE_READ_BYTES = 50 * 1024
+_MAX_READ_LINES = 800
 _READ_ONLY_TOOLS = frozenset({"read_file", "read", "view_file", "view"})
 _TEXT_READ_EXTS = frozenset({
     ".md", ".txt", ".log", ".json", ".jsonl", ".yaml", ".yml", ".toml", ".xml",
     ".csv", ".tsv", ".py", ".js", ".ts", ".jsx", ".tsx", ".sh", ".ps1", ".sql",
-    ".html", ".css", ".ini", ".cfg", ".conf",
+    ".html", ".css", ".ini", ".cfg", ".conf", ".gd", ".gdshader", ".tscn", ".tres",
 })
 _RANGE_KEYS = frozenset({"startline", "endline", "start_line", "end_line", "offset", "limit", "view_range", "byteoffset", "byte_offset"})
 _TOOL_ARG_KEYS = frozenset({"toolcall", "tool_input", "toolinput", "toolargs", "arguments", "args", "input", "parameters"})
@@ -133,14 +134,32 @@ def _normalize_git_variants(cmd: str) -> list[str]:
     return variants
 
 
-def _has_range_value(val: object) -> bool:
-    if val is None or isinstance(val, bool):
-        return False
-    if isinstance(val, (list, tuple, set)):
-        return any(_has_range_value(x) for x in val)
-    if isinstance(val, dict):
-        return bool(val)
-    return str(val).strip() != ""
+def _pos_int(val: object) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if val >= 1 else None
+    if isinstance(val, str) and val.strip().isdigit():
+        n = int(val.strip())
+        return n if n >= 1 else None
+    return None
+
+
+def _dict_has_bounded_range(cur: dict) -> bool:
+    low_map = {k.lower(): v for k, v in cur.items()}
+    vr = low_map.get("view_range")
+    if isinstance(vr, (list, tuple)) and len(vr) == 2:
+        s, e = _pos_int(vr[0]), _pos_int(vr[1])
+        if s is not None and e is not None and s <= e and (e - s + 1) <= _MAX_READ_LINES:
+            return True
+    sl = _pos_int(low_map.get("startline") if "startline" in low_map else low_map.get("start_line"))
+    el = _pos_int(low_map.get("endline") if "endline" in low_map else low_map.get("end_line"))
+    if sl is not None and el is not None and sl <= el and (el - sl + 1) <= _MAX_READ_LINES:
+        return True
+    lim = _pos_int(low_map.get("limit"))
+    if lim is not None and lim <= _MAX_READ_LINES:
+        return True
+    return False
 
 
 def _has_read_range(payload: dict) -> bool:
@@ -149,9 +168,9 @@ def _has_read_range(payload: dict) -> bool:
         cur = stack.pop()
         if not isinstance(cur, dict):
             continue
+        if _dict_has_bounded_range(cur):
+            return True
         for k, v in cur.items():
-            if k.lower() in _RANGE_KEYS and _has_range_value(v):
-                return True
             if k.lower() in _TOOL_ARG_KEYS and isinstance(v, dict):
                 stack.append(v)
     return False
@@ -169,18 +188,19 @@ def _large_read_block(payload: dict, path_strs: list[str]) -> str | None:
             p = Path(stripped).expanduser()
             if not p.is_absolute():
                 p = cwd / p
-            if p.suffix.lower() not in _TEXT_READ_EXTS:
+            rp = p.resolve()
+            if rp.suffix.lower() not in _TEXT_READ_EXTS:
                 continue
-            if not p.is_file():
+            if not rp.is_file():
                 continue
-            sz = p.stat().st_size
+            sz = rp.stat().st_size
             if sz > _LARGE_READ_BYTES:
                 return (
                     f"Blocked by pre_tool_guard_hook: unfiltered read of large file '{raw}' "
                     f"({sz} B > {_LARGE_READ_BYTES} B). Use compress_context(file_path=..., "
                     "section='--grep:term@N') or specify StartLine/EndLine."
                 )
-        except (OSError, ValueError):
+        except (OSError, RuntimeError, ValueError):
             continue
     return None
 
@@ -207,12 +227,11 @@ def _check_payload(payload: dict) -> str | None:
             if _is_secret_path(p):
                 return f"Blocked by pre_tool_guard_hook: access to secret path '{p}'."
 
-    if path_strs and tool_low in _READ_ONLY_TOOLS:
+    is_view_editor = tool_low == "str_replace_editor" and any(c.strip().lower() in ("view", "view_range") for c in cmds)
+    if path_strs and (tool_low in _READ_ONLY_TOOLS or is_view_editor):
         large_err = _large_read_block(payload, path_strs)
         if large_err:
             return large_err
-
-    is_view_editor = tool_low == "str_replace_editor" and any(c.strip().lower() in ("view", "view_range") for c in cmds)
     if path_strs and tool_low in hs._MUTATION_TOOLS and not is_view_editor and _is_tdd_guard_active(payload):
         for p in path_strs:
             if _is_test_path(p):

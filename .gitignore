@@ -31,5 +31,6 @@ test-results/
 !/scripts/sync_library.py
 !/scripts/evidence_seal.py
 !/scripts/ab_eval.py
+!/scripts/transcript_metrics.py
 /test/
 

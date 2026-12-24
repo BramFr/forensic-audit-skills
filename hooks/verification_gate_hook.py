@@ -6,6 +6,7 @@ import ast
 from collections import Counter
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -548,14 +549,14 @@ def reconcile_ledger(ledger: dict) -> bool:
     return changed
 
 
-def _handle_pre_tool_use(payload: dict, harness: str, agy_runtime: bool) -> None:
+def check_pre_tool_use(payload: dict, harness: str = "antigravity", agy_runtime: bool = False) -> str | None:
     tool_name = hs.extract_tool_name(payload)
     tool_low, cwd, sid = tool_name.lower(), hs.resolve_cwd(payload), hs.session_id(payload)
 
     if tool_low in _BUILTIN_WEB_SEARCH_TOOLS:
         if _has_web_search_mcp(cwd):
-            hs.emit_pre_deny(harness, f"Blocked built-in '{tool_name}': 'web-search' MCP is configured. Use search_website(auto_open_top=1) instead.")
-        hs.emit_pre_allow(harness, agy_runtime)
+            return f"Blocked built-in '{tool_name}': 'web-search' MCP is configured. Use search_website(auto_open_top=1) instead."
+        return None
 
     cmds = hs.extract_shell_commands(payload)
     is_view_editor = tool_low == "str_replace_editor" and any(c.strip().lower() in ("view", "view_range") for c in cmds)
@@ -582,13 +583,19 @@ def _handle_pre_tool_use(payload: dict, harness: str, agy_runtime: bool) -> None
                 if reconcile_ledger(ledger):
                     _save_ledger(l_cwd, str(ledger.get("session_id") or sid), ledger, fp=fp)
                 if corrupt := (ledger.get("corrupt_files") or {}):
-                    hs.emit_pre_deny(harness, f"Blocked commit/push/PR: unresolved structural error ({next(iter(corrupt.values()))}).")
+                    return f"Blocked commit/push/PR: unresolved structural error ({next(iter(corrupt.values()))})."
                 if unjudged := (ledger.get("unjudged_edits") or {}):
                     names = ", ".join(Path(p).name for p in list(unjudged.keys())[:3])
-                    hs.emit_pre_deny(harness, f"Blocked commit/push/PR: unjudged edit(s) [{names}] require blind-mcp-judge PASS before commit/push/PR.")
+                    return f"Blocked commit/push/PR: unjudged edit(s) [{names}] require blind-mcp-judge PASS before commit/push/PR."
             if dirty_err := _check_git_repo_dirty_structure(cwd):
-                hs.emit_pre_deny(harness, f"Blocked commit/push/PR: {dirty_err}")
+                return f"Blocked commit/push/PR: {dirty_err}"
 
+    return None
+
+
+def _handle_pre_tool_use(payload: dict, harness: str, agy_runtime: bool) -> None:
+    if reason := check_pre_tool_use(payload, harness, agy_runtime):
+        hs.emit_pre_deny(harness, reason)
     hs.emit_pre_allow(harness, agy_runtime)
 
 
@@ -667,6 +674,53 @@ def _handle_post_tool_use(payload: dict, harness: str) -> None:
     sys.exit(0)
 
 
+def _pop_pending_hints(cwd: Path, sid: str) -> list[str]:
+    hints: list[str] = []
+    now = time.time()
+    try:
+        cwd_key = hs.ledger_key(cwd.resolve(), sid)
+    except OSError:
+        cwd_key = hs.ledger_key(cwd, sid)
+    fname = f"hints_{cwd_key}.json"
+    for sdir in hs._candidate_state_dirs(cwd):
+        if hs.is_symlink_or_reparse(sdir):
+            continue
+        hfp = sdir / fname
+        if not hfp.is_file() or hs.is_symlink_or_reparse(hfp):
+            continue
+        with hs.file_lock(hfp.with_suffix(".lock")):
+            if not hfp.is_file() or hs.is_symlink_or_reparse(hfp):
+                continue
+            try:
+                data = json.loads(hfp.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            updated = data.get("updated_at")
+            if isinstance(updated, bool) or not isinstance(updated, (int, float)) or not math.isfinite(updated):
+                continue
+            if updated > 0 and (now - float(updated)) > hs.LEDGER_TTL_S:
+                continue
+            raw_hints = data.get("pending_hints")
+            if not isinstance(raw_hints, list) or not raw_hints:
+                continue
+            popped: list[str] = []
+            for item in raw_hints:
+                s = hs.sanitize_hint_text(str(item))
+                if s and s not in popped and s not in hints:
+                    popped.append(s)
+            data["pending_hints"] = []
+            data["updated_at"] = time.time()
+            try:
+                hs.atomic_write_json(hfp, data)
+            except Exception as exc:
+                print(f"[WARN] failed to clear pending_hints: {exc}", file=sys.stderr)
+                continue
+            hints.extend(popped)
+    return hints
+
+
 def _handle_post_invocation(payload: dict) -> None:
     cwd, sid, warnings = hs.resolve_cwd(payload), hs.session_id(payload), []
     for fp, ledger in hs.find_matching_ledgers(cwd, sid):
@@ -674,8 +728,14 @@ def _handle_post_invocation(payload: dict) -> None:
             warnings.append(w)
             ledger["pending_post_warning"] = ""
             _save_ledger(Path(str(ledger.get("cwd") or cwd)), str(ledger.get("session_id") or sid), ledger, fp=fp)
+    hints = _pop_pending_hints(cwd, sid)
     if warnings:
-        print(json.dumps({"injectSteps": [{"userMessage": " | ".join(warnings)[:500]}], "terminationBehavior": "force_continue"}, ensure_ascii=False))
+        steps: list[dict] = [{"userMessage": " | ".join(warnings)[:500]}]
+        if hints:
+            steps.append({"systemMessage": {"systemMessage": " | ".join(hints)[:500]}})
+        print(json.dumps({"injectSteps": steps, "terminationBehavior": "force_continue"}, ensure_ascii=False))
+    elif hints:
+        print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": " | ".join(hints)[:500]}}]}, ensure_ascii=False))
     else:
         print("{}")
     sys.exit(0)

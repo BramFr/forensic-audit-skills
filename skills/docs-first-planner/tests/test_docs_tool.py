@@ -226,9 +226,13 @@ def test_m8_brief_and_20_hook_prompts_dedupe_and_failsafe(tmp_path: Path):
         res2 = subprocess.run([sys.executable, "-B", str(DOCS_TOOL), "brief", "--hook"], input=payload, capture_output=True, text=True, encoding="utf-8")
         assert res2.returncode == 0 and json.loads(res2.stdout) == {}
 
-    # Modify playbook mtime -> re-injects
+    # Unchanged rendered brief after mtime-only touch -> suppressed ({})
     pb_file.write_text(pb_file.read_text(encoding="utf-8") + "\n", encoding="utf-8")
     payload0 = json.dumps({"conversationId": "conv-m8-01", "cwd": str(nested), "lastUserInput": "Check calibration parameter query variant 1", "hookEventName": "PreInvocation"})
+    res3_noop = subprocess.run([sys.executable, "-B", str(DOCS_TOOL), "brief", "--hook"], input=payload0, capture_output=True, text=True, encoding="utf-8")
+    assert res3_noop.returncode == 0 and json.loads(res3_noop.stdout) == {}
+    # Actual playbook parameter change -> re-injects
+    pb_file.write_text(_pb_doc("playbook/01", "calibration-limits", extra_param="p_four|9|pct|0..10|EV-P1|1|2026-11-16"), encoding="utf-8")
     res3 = subprocess.run([sys.executable, "-B", str(DOCS_TOOL), "brief", "--hook"], input=payload0, capture_output=True, text=True, encoding="utf-8")
     assert "injectSteps" in json.loads(res3.stdout)
 
@@ -848,7 +852,7 @@ def test_feature47_hook_pointer_dedupe_and_legacy_list_compat(tmp_path: Path, mo
     ).hexdigest()[:12]
     cache_dir = fake_tmp / f"antigravity_playbook_hook_cache_{uid_hash}"
     legacy_conv = "conv-f47-legacy"
-    conv_hash = hashlib.sha256(legacy_conv.encode("utf-8")).hexdigest()[:16]
+    conv_hash = hashlib.sha256(f"{legacy_conv}|{docs.resolve()}".encode("utf-8")).hexdigest()[:16]
     (cache_dir / f"{conv_hash}.json").write_text(json.dumps(["old-dedupe-key"]), encoding="utf-8")
     r_leg = subprocess.run(
         [sys.executable, "-B", str(DOCS_TOOL), "--docs", str(docs), "brief", "--hook"],
@@ -881,7 +885,7 @@ def test_feature47_stop_quality_hook_dual_harness_pass_block_and_loop_guard(tmp_
     stop_entries = hooks_cfg.get("stop-quality-gate", {}).get("Stop", [])
     assert stop_entries and all(isinstance(it, dict) and "hooks" not in it and it.get("type") == "command" for it in stop_entries)
     assert any("hooks/stop_quality_hook.py" in it.get("command", "") and it.get("timeout") == 15 for it in stop_entries)
-    pre_entries = hooks_cfg.get("archive-guard", {}).get("PreToolUse", [])
+    pre_entries = hooks_cfg.get("pre-tool-dispatch", {}).get("PreToolUse", [])
     assert pre_entries and all(isinstance(it, dict) and isinstance(it.get("hooks"), list) for it in pre_entries)
 
     # 2. Fail-safe on empty/bad stdin and empty dir
@@ -972,9 +976,9 @@ def test_feature50_pre_tool_guard_hook_dual_harness_secrets_and_tdd(tmp_path: Pa
 
     # Registered in antigravity-hooks.json under PreToolUse while preserving stop timeout=15
     hooks_cfg = json.loads((repo_root / "hooks" / "antigravity-hooks.json").read_text(encoding="utf-8"))
-    dmg_entries = hooks_cfg.get("damage-control-guard", {}).get("PreToolUse", [])
+    dmg_entries = hooks_cfg.get("pre-tool-dispatch", {}).get("PreToolUse", [])
     assert dmg_entries and any(
-        "hooks/pre_tool_guard_hook.py" in h.get("command", "")
+        "hooks/pre_tool_dispatch.py" in h.get("command", "")
         for it in dmg_entries
         for h in it.get("hooks", [])
     )

@@ -15,47 +15,21 @@
       }
     ]
   },
-  "archive-guard": {
+  "pre-tool-dispatch": {
     "PreToolUse": [
       {
         "matcher": ".*",
         "hooks": [
           {
             "type": "command",
-            "command": "python -B hooks/archive_block_hook.py --antigravity",
-            "timeout": 5
-          }
-        ]
-      }
-    ]
-  },
-  "damage-control-guard": {
-    "PreToolUse": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python -B hooks/pre_tool_guard_hook.py --antigravity",
-            "timeout": 5
+            "command": "python -B hooks/pre_tool_dispatch.py --antigravity",
+            "timeout": 10
           }
         ]
       }
     ]
   },
   "verification-gate": {
-    "PreToolUse": [
-      {
-        "matcher": ".*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python -B hooks/verification_gate_hook.py --pre-tool-use --antigravity",
-            "timeout": 10
-          }
-        ]
-      }
-    ],
     "PostToolUse": [
       {
         "matcher": ".*",

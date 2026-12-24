@@ -28,3 +28,10 @@ Load detailed rules on demand via `compress_context` (`mcp/context-compressor`, 
 
 - Antigravity lifecycle hooks (`hooks/playbook_brief_hook.py` -> `docs_tool.py brief --hook`) exit `0` and emit valid JSON on `stdout` (`{}` for no-op, or `{"injectSteps": [...]}` for playbook injection); any non-zero exit fails open without injecting.
 - Prefer reusable custom subagents in `.agents/agents/` (`forensic-executor` default `flash` / `pro` Tier 3, `forensic-docs` `flash`, `blind-mcp-judge` `pro`) with `inheritMcp: true, inheritCustomizations: false` across Wave 1 (parallel, `0` overlap) and Wave 2 (blind judge).
+
+## Execution & Judge Discipline
+
+- **Batch Edits & Slicing:** Bundle `>= 2` edits in one file or `>= 3` files into one atomic `python -B -` script; slice large files (`.gd`/`.gdshader`/`.tscn`/`.md`) via `compress_context` or `StartLine`/`EndLine`.
+- **Bounded Delegation:** Route multi-file implementation/docs to `forensic-executor` / `forensic-docs` (`flash` default; `pro` for T3).
+- **Turn & Context Hygiene:** Skip `manage_task(status)` polling and wait for reactive wakeup; above `200k` context tokens, finish the active batch and hand off cleanly to a fresh session.
+- **Judge Batching:** Run one final `blind-mcp-judge` (`pro`, read-only) per completed batch (at most one re-check on `FAIL`); avoid mid-batch micro-rejudges.

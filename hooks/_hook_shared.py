@@ -2,13 +2,19 @@
 """Shared pure-stdlib helpers for 3-harness lifecycle hooks (payload, shell unwrapping, and .harness/state/ ledgers)."""
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import shlex
+import stat
+import tempfile
 import time
+import unicodedata
 
 LEDGER_TTL_S = 14400.0
 
@@ -27,6 +33,14 @@ _PATH_KEYS = frozenset({
     "target_file", "target_path", "dirPath", "directory", "Directory",
 })
 _SHELL_CMD_KEYS = frozenset({"CommandLine", "command", "cmd"})
+_SKIP_TOP_KEYS_LOWER = frozenset(k.lower() for k in _SKIP_TOP_KEYS)
+_PATH_KEYS_LOWER = frozenset(k.lower() for k in _PATH_KEYS)
+_SHELL_CMD_KEYS_LOWER = frozenset(k.lower() for k in _SHELL_CMD_KEYS)
+_JSON_STR_ARG_KEYS_LOWER = frozenset({
+    "toolargs", "tool_input", "toolinput", "arguments", "args",
+    "toolresult", "input", "parameters", "toolcall",
+})
+_SAFE_BASE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _MUTATION_TOOLS = frozenset({
     "edit", "write", "multiedit", "notebookedit", "create",
     "edit_file", "write_file", "write_to_file",
@@ -68,11 +82,23 @@ _SKIP_SCAN_DIRS = frozenset({
 
 
 def extract_tool_name(payload: dict) -> str:
-    tc = payload.get("toolCall")
-    tc_name = tc.get("name") if isinstance(tc, dict) else ""
-    return str(
-        tc_name or payload.get("tool_name") or payload.get("toolName") or payload.get("tool") or ""
-    ).strip()
+    tc = None
+    for k, v in payload.items():
+        if k.lower() == "toolcall" and isinstance(v, dict):
+            tc = v
+            break
+    tc_name = ""
+    if isinstance(tc, dict):
+        for k, v in tc.items():
+            if k.lower() == "name" and v is not None:
+                tc_name = str(v)
+                break
+    if not tc_name:
+        for k, v in payload.items():
+            if k.lower() in ("tool_name", "toolname", "tool") and v is not None and str(v).strip():
+                tc_name = str(v)
+                break
+    return tc_name.strip()
 
 
 def is_agy_runtime(payload: dict | None, argv: list[str], stop_mode: bool = False) -> bool:
@@ -120,7 +146,7 @@ def parse_json_strings(obj, depth: int = 0):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if k in ("toolArgs", "tool_input", "arguments", "Arguments", "args", "toolResult", "input") and isinstance(v, str):
+            if k.lower() in _JSON_STR_ARG_KEYS_LOWER and isinstance(v, str):
                 out[k] = parse_json_strings(v, depth + 1)
             elif isinstance(v, (dict, list)):
                 out[k] = parse_json_strings(v, depth + 1)
@@ -171,9 +197,10 @@ def extract_path_strings(obj) -> list[str]:
     out: list[str] = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in _PATH_KEYS:
+            kl = k.lower()
+            if kl in _PATH_KEYS_LOWER:
                 out.extend(s for s in iter_strings(v) if s.strip())
-            elif k not in _SKIP_TOP_KEYS and isinstance(v, (dict, list)):
+            elif kl not in _SKIP_TOP_KEYS_LOWER and isinstance(v, (dict, list)):
                 out.extend(extract_path_strings(v))
     elif isinstance(obj, list):
         for it in obj:
@@ -185,9 +212,10 @@ def extract_shell_commands(obj) -> list[str]:
     cmds: list[str] = []
     if isinstance(obj, dict):
         for k, v in obj.items():
-            if k in _SHELL_CMD_KEYS and isinstance(v, str) and v.strip():
+            kl = k.lower()
+            if kl in _SHELL_CMD_KEYS_LOWER and isinstance(v, str) and v.strip():
                 cmds.append(v)
-            elif k not in _SKIP_TOP_KEYS and isinstance(v, (dict, list)):
+            elif kl not in _SKIP_TOP_KEYS_LOWER and isinstance(v, (dict, list)):
                 cmds.extend(extract_shell_commands(v))
     elif isinstance(obj, list):
         for it in obj:
@@ -397,9 +425,122 @@ def ledger_key(root: Path, sid: str) -> str:
     return hashlib.sha256(f"{root}|{sid}".encode("utf-8")).hexdigest()[:16]
 
 
+def is_symlink_or_reparse(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & 0x0400)
+
+
+def sanitize_basename(name: str) -> str:
+    cleaned = _SAFE_BASE_RE.sub("", "".join(
+        ch for ch in str(name)
+        if not unicodedata.category(ch).startswith("C")
+    )).strip(".")[:48]
+    return cleaned or "file"
+
+
+def sanitize_hint_text(text: str, max_len: int = 200) -> str:
+    stripped = "".join(
+        " " if ch in ("\r", "\n", "\t") else ch
+        for ch in str(text)
+        if ch in ("\r", "\n", "\t") or not unicodedata.category(ch).startswith("C")
+    )
+    collapsed = " ".join(stripped.split())
+    return collapsed[:max_len]
+
+
+def atomic_write_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_str = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_str)
+    try:
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        os.write(fd, payload)
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        os.close(fd)
+        fd = -1
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                return
+            except OSError as exc:
+                winerr = getattr(exc, "winerror", None)
+                if exc.errno == errno.EACCES or winerr in (5, 32):
+                    if attempt < 4:
+                        time.sleep(0.01 * (attempt + 1))
+                        continue
+                raise
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def file_lock(lock_path: Path):
+    if is_symlink_or_reparse(lock_path) or is_symlink_or_reparse(lock_path.parent):
+        yield
+        return
+    fh = None
+    locked_mode = ""
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fh = open(lock_path, "a+b")
+        if os.name == "nt":
+            import msvcrt
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+            locked_mode = "nt"
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked_mode = "posix"
+    except Exception:
+        locked_mode = ""
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if locked_mode == "nt":
+                    import msvcrt
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                elif locked_mode == "posix":
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
 def ledger_path(cwd: Path, sid: str) -> Path:
     root = resolve_state_root(cwd)
     return ledger_dir(cwd) / f"{ledger_key(root, sid)}.json"
+
+
+def hints_state_file(cwd: Path, sid: str, create_dir: bool = True) -> Path:
+    root = resolve_state_root(cwd)
+    sdir = ledger_dir(cwd) if create_dir else (root / ".harness" / "state")
+    return sdir / f"hints_{ledger_key(cwd.resolve(), sid)}.json"
 
 
 def _candidate_state_dirs(cwd: Path, extra_roots: list[Path] | None = None) -> list[Path]:
@@ -454,7 +595,7 @@ def find_matching_ledgers(
         except OSError:
             continue
         for fp in files:
-            if fp.name.startswith("stop_retry_"):
+            if fp.name.startswith(("stop_retry_", "hints_")):
                 continue
             rp_file = fp.resolve()
             if rp_file in seen_files:
