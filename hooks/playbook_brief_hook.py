@@ -33,8 +33,88 @@ _PROJECT_MARKER_SUFFIXES = (".sln", ".csproj")
 
 
 def _resolve_baseline_gemini_md() -> Path | None:
-    cand = _HOOK_DIR.parent / "GEMINI.md"
-    return cand if cand.is_file() else None
+    root = _HOOK_DIR.parent
+    for rel in (Path("rules") / "GEMINI.md", Path("GEMINI.md")):
+        cand = root / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _customization_budget_warning(project_dir: Path) -> str | None:
+    """Read-only estimate of local + global skills/agents frontmatter + enabled MCP servers vs 20k budget."""
+    import re as _re
+    est_chars = 0
+    home = Path.home()
+    scan_dirs = [
+        project_dir / ".agents" / "skills",
+        home / ".gemini" / "config" / "skills",
+    ]
+    seen_dirs: set[Path] = set()
+    for skills_dir in scan_dirs:
+        if not skills_dir.is_dir():
+            continue
+        try:
+            count = 0
+            for entry in sorted(skills_dir.iterdir()):
+                if count >= 250:
+                    break
+                try:
+                    resolved_entry = entry.resolve()
+                except OSError:
+                    continue
+                if not resolved_entry.is_dir() or resolved_entry in seen_dirs:
+                    continue
+                seen_dirs.add(resolved_entry)
+                skill_md = resolved_entry / "SKILL.md"
+                try:
+                    resolved_md = skill_md.resolve()
+                    if not resolved_md.is_file():
+                        continue
+                except OSError:
+                    continue
+                count += 1
+                try:
+                    with open(resolved_md, "r", encoding="utf-8-sig", errors="replace") as fh:
+                        head = fh.read(4096)
+                except OSError:
+                    continue
+                if m := _re.match(r"\A---\r?\n(.*?)\r?\n---", head, _re.S):
+                    est_chars += len(m.group(1)) + len(str(entry)) + 9
+                else:
+                    est_chars += len(str(entry)) + 9
+        except OSError:
+            pass
+    est_tokens = est_chars // 4
+    mcp_cands = (
+        home / ".gemini" / "config" / "mcp_config.json",
+        home / ".gemini" / "antigravity-cli" / "mcp_config.json",
+        project_dir / ".mcp.json",
+        project_dir / "mcp_config.json",
+    )
+    seen_servers: set[str] = set()
+    for mcp_cfg in mcp_cands:
+        if not mcp_cfg.is_file() or hs.is_symlink_or_reparse(mcp_cfg):
+            continue
+        try:
+            data = json.loads(mcp_cfg.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for ckey in ("mcpServers", "servers"):
+                    servers = data.get(ckey)
+                    if isinstance(servers, dict):
+                        for name, entry in servers.items():
+                            if isinstance(entry, dict) and entry.get("disabled") is not True and entry.get("enabled", True) is not False:
+                                seen_servers.add(str(name).lower())
+        except Exception:
+            continue
+    est_tokens += len(seen_servers) * 500
+    if est_tokens > 12_000:
+        est_k = max(1, round(est_tokens / 1000))
+        return (
+            f"Tip: workspace skills + active MCPs (~{est_k}k est. tokens) approach Antigravity's "
+            "20k customization budget; if blind-mcp-judge is evicted, register it read-only via define_subagent."
+        )
+    return None
 
 
 def _is_project_folder(folder: Path) -> bool:
@@ -97,7 +177,7 @@ def _sync_project_gemini_md(parsed_in: dict | None, argv: list[str]) -> None:
         global_gemini = (Path.home() / ".gemini" / "GEMINI.md").resolve()
         if target.resolve() == global_gemini:
             return
-        if target.is_symlink() and not target.resolve().is_relative_to(project_dir.resolve()):
+        if hs.is_symlink_or_reparse(target) and not target.resolve().is_relative_to(project_dir.resolve()):
             return
         expected = baseline_path.read_text(encoding="utf-8").replace("\r\n", "\n")
         if target.is_file():
@@ -150,9 +230,6 @@ def main() -> None:
     except Exception:
         raw_stdin = ""
     tool = _resolve_docs_tool()
-    if tool is None:
-        print("{}")
-        return
     argv = sys.argv[1:]
     is_copilot = _is_copilot_session(raw_stdin, argv)
     is_claude = not is_copilot and _is_claude_session(argv)
@@ -161,8 +238,19 @@ def main() -> None:
         parsed_in = json.loads(raw_stdin) if raw_stdin.strip() else None
     except Exception:
         parsed_in = None
+    budget_warn: str | None = None
     if not is_copilot and not is_claude:
         _sync_project_gemini_md(parsed_in, argv)
+        ev_ss = str((parsed_in or {}).get("hookEventName") or (parsed_in or {}).get("hook_event_name") or "").strip().lower()
+        if ev_ss == "sessionstart" or (not ev_ss and "--session-start" in argv):
+            if isinstance(parsed_in, dict):
+                budget_warn = _customization_budget_warning(hs.resolve_cwd(parsed_in))
+    if tool is None:
+        if budget_warn:
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": budget_warn}}]}, ensure_ascii=False))
+        else:
+            print("{}")
+        return
     if isinstance(parsed_in, dict) and (is_copilot or is_claude or any(k in parsed_in for k in ("sessionId", "session_id", "initialPrompt", "initial_prompt"))):
         norm = dict(parsed_in)
         sid = norm.get("sessionId") or norm.get("session_id")
@@ -188,9 +276,24 @@ def main() -> None:
 
     out_txt = buf.getvalue().strip()
     if not out_txt:
-        print("{}")
+        if budget_warn:
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": budget_warn}}]}, ensure_ascii=False))
+        else:
+            print("{}")
         return
     if not is_copilot and not is_claude:
+        if budget_warn:
+            try:
+                parsed_agy = json.loads(out_txt)
+            except Exception:
+                parsed_agy = {}
+            if not isinstance(parsed_agy, dict):
+                parsed_agy = {}
+            steps_agy = parsed_agy.get("injectSteps") if isinstance(parsed_agy.get("injectSteps"), list) else []
+            steps_agy.append({"systemMessage": {"systemMessage": budget_warn}})
+            parsed_agy["injectSteps"] = steps_agy
+            print(json.dumps(parsed_agy, ensure_ascii=False))
+            return
         print(out_txt)
         return
     try:

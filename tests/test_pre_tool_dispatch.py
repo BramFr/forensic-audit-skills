@@ -133,7 +133,7 @@ def test_security_gate_exception_fails_closed_with_stderr(tmp_path: Path, monkey
     ws.mkdir()
     disp = _load_mod("disp_fc_mod", DISPATCH_HOOK)
 
-    def _boom(_payload):
+    def _boom(_payload, **_kwargs):
         raise RuntimeError("boom-gate")
 
     monkeypatch.setattr(disp.ptg, "_check_payload", _boom)

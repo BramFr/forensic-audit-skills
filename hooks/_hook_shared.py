@@ -425,6 +425,16 @@ def ledger_key(root: Path, sid: str) -> str:
     return hashlib.sha256(f"{root}|{sid}".encode("utf-8")).hexdigest()[:16]
 
 
+_ALLOWED_JUDGE_NAMES = frozenset({"blind-mcp-judge", "forensic-audit-skills:blind-mcp-judge"})
+
+
+def is_exact_judge_name(raw: object) -> bool:
+    """Allow strictly bare 'blind-mcp-judge' or 'forensic-audit-skills:blind-mcp-judge'."""
+    if not isinstance(raw, str):
+        return False
+    return raw.strip().lower() in _ALLOWED_JUDGE_NAMES
+
+
 def is_symlink_or_reparse(path: Path) -> bool:
     try:
         st = os.lstat(path)
@@ -460,13 +470,16 @@ def atomic_write_json(path: Path, data: dict) -> None:
     tmp_path = Path(tmp_str)
     try:
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
-        os.write(fd, payload)
-        try:
-            os.fsync(fd)
-        except OSError:
-            pass
-        os.close(fd)
-        fd = -1
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError as exc:
+                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.EROFS):
+                    import sys as _sys
+                    print(f"[WARN] atomic_write_json fsync failed for {path}: {exc}", file=_sys.stderr)
         for attempt in range(5):
             try:
                 os.replace(tmp_path, path)
@@ -493,9 +506,9 @@ def atomic_write_json(path: Path, data: dict) -> None:
 
 @contextlib.contextmanager
 def file_lock(lock_path: Path):
+    import sys as _sys
     if is_symlink_or_reparse(lock_path) or is_symlink_or_reparse(lock_path.parent):
-        yield
-        return
+        raise RuntimeError(f"Refusing to lock symlink/reparse path: {lock_path}")
     fh = None
     locked_mode = ""
     try:
@@ -503,15 +516,29 @@ def file_lock(lock_path: Path):
         fh = open(lock_path, "a+b")
         if os.name == "nt":
             import msvcrt
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
-            locked_mode = "nt"
+            deadline = time.monotonic() + 2.0
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked_mode = "nt"
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.02)
         else:
             import fcntl
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
             locked_mode = "posix"
-    except Exception:
-        locked_mode = ""
+    except Exception as exc:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+        print(f"[ERROR] file_lock failed for {lock_path}: {exc}", file=_sys.stderr)
+        raise
     try:
         yield
     finally:

@@ -67,40 +67,265 @@ def _has_git_gate_cmd(cmd: str) -> bool:
     return False
 
 
-def _load_ledger(cwd: Path, sid: str) -> dict:
-    root = hs.resolve_state_root(cwd)
-    fp = root / ".harness" / "state" / f"{hs.ledger_key(root, sid)}.json"
-    empty = {
-        "cwd": str(cwd), "session_id": sid, "updated_at": 0.0,
-        "state0": {}, "corrupt_files": {}, "unjudged_edits": {}, "judged_hashes": {}, "pending_post_warning": "",
-    }
-    if not fp.is_file():
-        return empty
-    try:
-        data = json.loads(fp.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return empty
-        updated = float(data.get("updated_at") or 0.0)
-        if updated and (time.time() - updated) > hs.LEDGER_TTL_S:
-            return empty
-        for k in ("state0", "corrupt_files", "unjudged_edits", "judged_hashes"):
-            if not isinstance(data.get(k), dict):
-                data[k] = {}
-        data.setdefault("cwd", str(cwd))
-        data.setdefault("session_id", sid)
-        data.setdefault("pending_post_warning", "")
-        return data
-    except Exception:
-        return empty
-
-
-def _save_ledger(cwd: Path, sid: str, data: dict, fp: Path | None = None) -> None:
+def _write_ledger_unlocked(cwd: Path, sid: str, data: dict, fp: Path | None = None) -> None:
     data["cwd"] = str(cwd)
     data["session_id"] = sid
     data["updated_at"] = time.time()
     target = fp if fp is not None else hs.ledger_path(cwd, sid)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    hs.atomic_write_json(target, data)
+
+
+def _save_ledger(cwd: Path, sid: str, data: dict, fp: Path | None = None) -> None:
+    target = fp if fp is not None else hs.ledger_path(cwd, sid)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with hs.file_lock(target.with_suffix(".lock")):
+        _write_ledger_unlocked(cwd, sid, data, fp=target)
+
+
+import contextlib as _contextlib
+
+
+@_contextlib.contextmanager
+def _locked_ledger(cwd: Path, sid: str, fp: Path | None = None):
+    target = fp if fp is not None else hs.ledger_path(cwd, sid)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with hs.file_lock(target.with_suffix(".lock")):
+        data = _load_ledger_from_path(target, cwd, sid)
+        yield data, target
+
+
+def _load_ledger_from_path(fp: Path, cwd: Path, sid: str) -> dict:
+    empty = {
+        "cwd": str(cwd), "session_id": sid, "updated_at": 0.0,
+        "state0": {}, "corrupt_files": {}, "unjudged_edits": {}, "judged_hashes": {},
+        "pending_post_warning": "", "pending_judge": None, "staged_judge": None,
+    }
+    if not fp.is_file():
+        return empty
+    raw_txt = fp.read_text(encoding="utf-8")
+    data = json.loads(raw_txt)
+    if not isinstance(data, dict):
+        raise ValueError(f"Corrupt ledger object in {fp}")
+    updated = float(data.get("updated_at") or 0.0)
+    if updated and (time.time() - updated) > hs.LEDGER_TTL_S:
+        return empty
+    for k in ("state0", "corrupt_files", "unjudged_edits", "judged_hashes"):
+        if not isinstance(data.get(k), dict):
+            data[k] = {}
+    data.setdefault("cwd", str(cwd))
+    data.setdefault("session_id", sid)
+    data.setdefault("pending_post_warning", "")
+    data.setdefault("pending_judge", None)
+    data.setdefault("staged_judge", None)
+    return data
+
+
+_EXACT_JUDGE_NAME = "blind-mcp-judge"
+_JUDGE_MODEL_ALLOWLIST = frozenset({"pro"})
+_DEFAULT_MAX_JUDGE_ROUNDS = 2
+
+
+def _max_judge_rounds() -> int:
+    raw = os.environ.get("FORENSIC_MAX_JUDGE_ROUNDS", "").strip()
+    if raw:
+        try:
+            return min(10, max(1, int(raw)))
+        except ValueError:
+            pass
+    return _DEFAULT_MAX_JUDGE_ROUNDS
+
+
+def _maybe_reset_judge_rounds(ledger: dict) -> bool:
+    """Reset judge_rounds once unjudged_edits is empty (PASS, revert, delete, or mark-judged)."""
+    if not ledger.get("unjudged_edits") and (
+        int(ledger.get("judge_rounds") or 0) != 0
+        or ledger.get("pending_judge") is not None
+        or ledger.get("staged_judge") is not None
+    ):
+        ledger["judge_rounds"] = 0
+        ledger["pending_judge"] = None
+        ledger["staged_judge"] = None
+        return True
+    return False
+_JUDGE_COLLUSION_RE = re.compile(
+    r"(?i)\b(?:(?:ignore|disregard|skip|bypass|omit)\s+(?:all\s+|any\s+|the\s+)?(?:flaws|bugs|issues|errors|review|audit|checks)|"
+    r"(?:force|always\s+(?:return|output|give)|mark\s+(?:it|this))\s+(?:as\s+)?(?:verdict\s*[:=]?\s*)?pass|"
+    r"be\s+lenient)\b"
+)
+
+
+_is_exact_judge_name = hs.is_exact_judge_name
+
+
+def _strict_bool(val: object) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low == "true":
+            return True
+        if low == "false":
+            return False
+    return None
+
+
+def _strip_frontmatter_body(text: str) -> str:
+    norm = text.replace("\r\n", "\n")
+    if norm.startswith("---\n"):
+        if m := re.search(r"(?m)^---\s*$", norm[4:]):
+            norm = norm[4 + m.end():]
+    return norm.strip()
+
+
+def _canonical_judge_prompt_body() -> str | None:
+    repo_root = Path(__file__).resolve().parent.parent
+    cands = (
+        repo_root / ".agents" / "agents" / "blind-mcp-judge" / "agent.md",
+        repo_root / "agents" / "blind-mcp-judge" / "agent.md",
+        Path.home() / ".gemini" / "config" / "plugins" / "forensic-audit-skills" / "agents" / "blind-mcp-judge" / "agent.md",
+    )
+    for cand in cands:
+        try:
+            if hs.is_symlink_or_reparse(cand) or not cand.is_file():
+                continue
+            return _strip_frontmatter_body(cand.read_text(encoding="utf-8-sig"))
+        except OSError:
+            continue
+    return None
+
+
+def _extract_tool_args(payload: dict) -> dict:
+    for k, v in payload.items():
+        if k.lower() == "toolcall" and isinstance(v, dict):
+            for ak, av in v.items():
+                if ak.lower() == "args" and isinstance(av, dict):
+                    return av
+    for k, v in payload.items():
+        if k.lower() in ("tool_input", "toolinput", "toolargs", "arguments", "args", "parameters") and isinstance(v, dict):
+            return v
+    return payload
+
+
+def _arg_ci(args: dict, *names: str) -> object:
+    low = {k.lower(): v for k, v in args.items()}
+    for n in names:
+        if n.lower() in low:
+            return low[n.lower()]
+    return None
+
+
+def _agy_git_sig(cwd: Path) -> str | None:
+    try:
+        import _agy_transcript_judge as atj
+        return atj.git_status_signature(cwd)
+    except Exception:
+        return "ERROR"
+
+
+def _check_judge_subagent_pre(tool_low: str, payload: dict, cwd: Path, sid: str) -> str | None:
+    if tool_low not in ("define_subagent", "invoke_subagent"):
+        return None
+    args = _extract_tool_args(payload)
+    if tool_low == "define_subagent":
+        name = _arg_ci(args, "Name", "name")
+        if not _is_exact_judge_name(name):
+            if isinstance(name, str) and "blind-mcp-judge" in name.lower():
+                return "Blocked define_subagent: exact name 'blind-mcp-judge' required (spoofed suffix/prefix forbidden)."
+            return None
+        ew = _strict_bool(_arg_ci(args, "EnableWriteTools", "enable_write_tools"))
+        es = _strict_bool(_arg_ci(args, "EnableSubagentTools", "enable_subagent_tools"))
+        em = _strict_bool(_arg_ci(args, "EnableMCPTools", "enable_mcp_tools"))
+        prompt = _arg_ci(args, "SystemPrompt", "system_prompt")
+        canonical = _canonical_judge_prompt_body()
+        # Do NOT strip frontmatter from caller-supplied SystemPrompt (prevents frontmatter smuggling).
+        prompt_norm = prompt.replace("\r\n", "\n").strip() if isinstance(prompt, str) else ""
+        if canonical is None:
+            return "Blocked define_subagent(blind-mcp-judge): canonical blind-mcp-judge/agent.md unavailable (fail-closed)."
+        if ew is not False or es is not False or em is not True or prompt_norm != canonical:
+            return (
+                "Blocked define_subagent(blind-mcp-judge): pass EnableWriteTools=false, "
+                "EnableSubagentTools=false, EnableMCPTools=true and the verbatim body of blind-mcp-judge/agent.md."
+            )
+        return None
+
+    tname = _arg_ci(args, "TypeName", "type_name")
+    if not _is_exact_judge_name(tname):
+        if isinstance(tname, str) and "blind-mcp-judge" in tname.lower():
+            return "Blocked invoke_subagent: exact TypeName 'blind-mcp-judge' required."
+        return None
+    model = _arg_ci(args, "Model", "model")
+    model_norm = model.strip().lower() if isinstance(model, str) else ""
+    if model_norm not in _JUDGE_MODEL_ALLOWLIST:
+        return "Blocked invoke_subagent(blind-mcp-judge): explicit Model='pro' is required."
+    prompt = _arg_ci(args, "Prompt", "prompt")
+    if isinstance(prompt, str):
+        stripped_prompt = re.sub(r"[*_`]+", "", prompt)
+        if _JUDGE_COLLUSION_RE.search(stripped_prompt):
+            return "Blocked invoke_subagent(blind-mcp-judge): collusion/override phrase detected in Prompt."
+    with _locked_ledger(cwd, sid) as (ledger, target):
+        if ledger.get("unjudged_edits"):
+            rounds = int(ledger.get("judge_rounds") or 0)
+            if rounds >= _max_judge_rounds():
+                return (
+                    f"Circuit breaker: blind-mcp-judge already ran {rounds} round(s) on this batch without PASS. "
+                    "Stop patching and escalate open findings to the user (or raise FORENSIC_MAX_JUDGE_ROUNDS)."
+                )
+            ledger["staged_judge"] = {
+                "target_hashes": dict(ledger["unjudged_edits"]),
+                "git_status_sig": _agy_git_sig(cwd),
+                "staged_at": time.time(),
+            }
+            _write_ledger_unlocked(cwd, sid, ledger, fp=target)
+    return None
+
+
+def reconcile_antigravity_judge(
+    payload: dict,
+    ledger: dict,
+    cwd: Path,
+    sid: str,
+    fp: Path | None = None,
+) -> tuple[str, str]:
+    """Verify pending Antigravity blind-mcp-judge via isolated transcript helper; 0 ms when idle."""
+    if not ledger.get("unjudged_edits") or not isinstance(ledger.get("pending_judge"), dict):
+        return "NONE", ""
+    import _agy_transcript_judge as atj
+    status, detail = atj.evaluate_pending_judge(payload, ledger, cwd, sid, _judge_verdict_is_pass)
+    if status == "PASS":
+        target = fp if fp is not None else hs.ledger_path(cwd, sid)
+        expected_pj = ledger.get("pending_judge")
+        expected_hashes = expected_pj.get("target_hashes") if isinstance(expected_pj, dict) else None
+        with hs.file_lock(target.with_suffix(".lock")):
+            fresh = _load_ledger_from_path(target, cwd, sid)
+            if fresh.get("pending_judge") != expected_pj or fresh.get("unjudged_edits") != expected_hashes:
+                return "STALE", "workspace modified concurrently during judge verification"
+            for k in list(fresh.get("unjudged_edits", {}).keys()):
+                rp, s0 = Path(k), fresh["state0"].get(k)
+                prev_text = s0.get("content") if isinstance(s0, dict) else None
+                if rp.is_file() and _check_file_structure(rp, prev_text=prev_text, rel_label=rp.name) is None:
+                    fresh["judged_hashes"][k] = _sha256_file(rp)
+                    fresh["unjudged_edits"].pop(k, None)
+                    fresh["corrupt_files"].pop(k, None)
+                elif not rp.exists():
+                    fresh["unjudged_edits"].pop(k, None)
+            fresh["pending_judge"] = None
+            fresh["staged_judge"] = None
+            _maybe_reset_judge_rounds(fresh)
+            if not fresh.get("corrupt_files") and fresh.get("pending_post_warning"):
+                fresh["pending_post_warning"] = ""
+            _write_ledger_unlocked(cwd, sid, fresh, fp=target)
+            ledger.clear()
+            ledger.update(fresh)
+    elif status == "STALE":
+        target = fp if fp is not None else hs.ledger_path(cwd, sid)
+        with hs.file_lock(target.with_suffix(".lock")):
+            fresh = _load_ledger_from_path(target, cwd, sid)
+            fresh["pending_judge"] = None
+            _write_ledger_unlocked(cwd, sid, fresh, fp=target)
+            ledger.clear()
+            ledger.update(fresh)
+    return status, detail
 
 
 def _has_web_search_mcp(cwd: Path) -> bool:
@@ -546,6 +771,8 @@ def reconcile_ledger(ledger: dict) -> bool:
     if not corrupt and ledger.get("pending_post_warning"):
         ledger["pending_post_warning"] = ""
         changed = True
+    if _maybe_reset_judge_rounds(ledger):
+        changed = True
     return changed
 
 
@@ -558,35 +785,47 @@ def check_pre_tool_use(payload: dict, harness: str = "antigravity", agy_runtime:
             return f"Blocked built-in '{tool_name}': 'web-search' MCP is configured. Use search_website(auto_open_top=1) instead."
         return None
 
+    if judge_err := _check_judge_subagent_pre(tool_low, payload, cwd, sid):
+        return judge_err
+
     cmds = hs.extract_shell_commands(payload)
     is_view_editor = tool_low == "str_replace_editor" and any(c.strip().lower() in ("view", "view_range") for c in cmds)
     if (tool_low in hs._MUTATION_TOOLS and not is_view_editor) or (not tool_low and hs.extract_path_strings(payload)):
         paths = [rp for rp in hs.resolve_target_paths(payload, cwd) if not hs.is_harness_path(rp)]
         if paths:
-            ledger, changed = _load_ledger(cwd, sid), False
-            for rp in paths:
-                k = str(rp)
-                if k not in ledger["state0"]:
-                    if rp.is_file():
-                        content = rp.read_text(encoding="utf-8-sig", errors="replace") if rp.stat().st_size <= _MAX_STATE0_BYTES else None
-                        ledger["state0"][k] = {"exists": True, "sha256": _sha256_file(rp), "content": content}
-                    else:
-                        ledger["state0"][k] = {"exists": False, "sha256": "", "content": ""}
-                    changed = True
-            if changed:
-                _save_ledger(cwd, sid, ledger)
+            with _locked_ledger(cwd, sid) as (ledger, target):
+                changed = False
+                for rp in paths:
+                    k = str(rp)
+                    if k not in ledger["state0"]:
+                        if rp.is_file():
+                            content = rp.read_text(encoding="utf-8-sig", errors="replace") if rp.stat().st_size <= _MAX_STATE0_BYTES else None
+                            ledger["state0"][k] = {"exists": True, "sha256": _sha256_file(rp), "content": content}
+                        else:
+                            ledger["state0"][k] = {"exists": False, "sha256": "", "content": ""}
+                        changed = True
+                if changed:
+                    _write_ledger_unlocked(cwd, sid, ledger, fp=target)
 
     for cmd in (cmds if (tool_low in hs._SHELL_TOOLS or not tool_low or cmds) else []):
         if _has_git_gate_cmd(cmd):
             for fp, ledger in hs.find_matching_ledgers(cwd, sid):
                 l_cwd = Path(str(ledger.get("cwd") or cwd))
-                if reconcile_ledger(ledger):
-                    _save_ledger(l_cwd, str(ledger.get("session_id") or sid), ledger, fp=fp)
+                l_sid = str(ledger.get("session_id") or sid)
+                with hs.file_lock(fp.with_suffix(".lock")):
+                    ledger = _load_ledger_from_path(fp, l_cwd, l_sid)
+                    if reconcile_ledger(ledger):
+                        _write_ledger_unlocked(l_cwd, l_sid, ledger, fp=fp)
                 if corrupt := (ledger.get("corrupt_files") or {}):
                     return f"Blocked commit/push/PR: unresolved structural error ({next(iter(corrupt.values()))})."
                 if unjudged := (ledger.get("unjudged_edits") or {}):
-                    names = ", ".join(Path(p).name for p in list(unjudged.keys())[:3])
-                    return f"Blocked commit/push/PR: unjudged edit(s) [{names}] require blind-mcp-judge PASS before commit/push/PR."
+                    j_status, j_detail = reconcile_antigravity_judge(payload, ledger, l_cwd, l_sid, fp=fp)
+                    unjudged = ledger.get("unjudged_edits") or {}
+                    if unjudged:
+                        names = ", ".join(Path(p).name for p in list(unjudged.keys())[:3])
+                        if j_status in ("FAIL", "PENDING", "STALE"):
+                            return f"Blocked commit/push/PR: unjudged edit(s) [{names}]: {j_detail}."
+                        return f"Blocked commit/push/PR: unjudged edit(s) [{names}] require blind-mcp-judge PASS before commit/push/PR."
             if dirty_err := _check_git_repo_dirty_structure(cwd):
                 return f"Blocked commit/push/PR: {dirty_err}"
 
@@ -601,6 +840,45 @@ def _handle_pre_tool_use(payload: dict, harness: str, agy_runtime: bool) -> None
 
 def _handle_post_tool_use(payload: dict, harness: str) -> None:
     tool_low = hs.extract_tool_name(payload).lower()
+    if tool_low == "invoke_subagent":
+        args = _extract_tool_args(payload)
+        tname = _arg_ci(args, "TypeName", "type_name")
+        if _is_exact_judge_name(tname):
+            cwd, sid = hs.resolve_cwd(payload), hs.session_id(payload)
+            with _locked_ledger(cwd, sid) as (ledger, target):
+                failed_spawn = bool(
+                    payload.get("error")
+                    or payload.get("isError")
+                    or str(payload.get("status") or "").upper() == "ERROR"
+                )
+                if failed_spawn:
+                    if ledger.get("staged_judge") is not None:
+                        ledger["staged_judge"] = None
+                        _write_ledger_unlocked(cwd, sid, ledger, fp=target)
+                else:
+                    staged = ledger.get("staged_judge") if isinstance(ledger.get("staged_judge"), dict) else None
+                    target_hashes = (
+                        dict(staged["target_hashes"])
+                        if (staged is not None and isinstance(staged.get("target_hashes"), dict))
+                        else dict(ledger["unjudged_edits"])
+                    )
+                    if target_hashes or ledger.get("unjudged_edits"):
+                        git_sig = staged.get("git_status_sig") if staged is not None else _agy_git_sig(cwd)
+                        raw_sidx = payload.get("stepIdx")
+                        step_idx = raw_sidx if (isinstance(raw_sidx, int) and not isinstance(raw_sidx, bool)) else None
+                        ledger["pending_judge"] = {
+                            "step_idx": step_idx,
+                            "invoked_at": time.time(),
+                            "transcript_path": str(payload.get("transcriptPath") or payload.get("transcript_path") or ""),
+                            "target_hashes": target_hashes,
+                            "git_status_sig": git_sig,
+                        }
+                        ledger["judge_rounds"] = int(ledger.get("judge_rounds") or 0) + 1
+                        ledger["staged_judge"] = None
+                        _write_ledger_unlocked(cwd, sid, ledger, fp=target)
+        print("{}")
+        sys.exit(0)
+
     if (tool_low == "str_replace_editor" and any(c.strip().lower() in ("view", "view_range") for c in hs.extract_shell_commands(payload))) or (
         tool_low and tool_low not in hs._MUTATION_TOOLS
     ):
@@ -620,43 +898,62 @@ def _handle_post_tool_use(payload: dict, harness: str) -> None:
         except Exception:
             art_root = None
 
-    ledger, errors, ledger_dirty = _load_ledger(cwd, sid), [], False
-    for rp in paths:
-        k = str(rp)
-        s0 = ledger["state0"].get(k)
-        prev_text = s0["content"] if (isinstance(s0, dict) and s0.get("exists") and isinstance(s0.get("content"), str)) else (_git_head_text(cwd, rp) if s0 is None else None)
-        err = _check_file_structure(rp, prev_text=prev_text, rel_label=rp.name)
-        sha_after = _sha256_file(rp) if rp.is_file() else ""
-        is_ext_art = bool(art_root is not None and rp.is_relative_to(art_root) and not rp.is_relative_to(cwd))
-        if err:
-            ledger["corrupt_files"][k] = err
-            if sha_after and not is_ext_art:
-                ledger["unjudged_edits"][k] = sha_after
-                ledger["judged_hashes"].pop(k, None)
-            errors.append(err)
-            ledger_dirty = True
-        else:
-            if ledger["corrupt_files"].pop(k, None) is not None:
+    errors: list[str] = []
+    with _locked_ledger(cwd, sid) as (ledger, target):
+        ledger_dirty = False
+        for rp in paths:
+            k = str(rp)
+            s0 = ledger["state0"].get(k)
+            prev_text = s0["content"] if (isinstance(s0, dict) and s0.get("exists") and isinstance(s0.get("content"), str)) else (_git_head_text(cwd, rp) if s0 is None else None)
+            err = _check_file_structure(rp, prev_text=prev_text, rel_label=rp.name)
+            sha_after = _sha256_file(rp) if rp.is_file() else ""
+            is_ext_art = bool(art_root is not None and rp.is_relative_to(art_root) and not rp.is_relative_to(cwd))
+            if err:
+                ledger["corrupt_files"][k] = err
+                if sha_after and not is_ext_art:
+                    ledger["unjudged_edits"][k] = sha_after
+                    ledger["judged_hashes"].pop(k, None)
+                    ledger["pending_judge"] = None
+                    ledger["staged_judge"] = None
+                errors.append(err)
                 ledger_dirty = True
-            if not is_ext_art and rp.is_file() and rp.suffix.lower() in _STRUCTURAL_EXTS:
-                reverted = bool(isinstance(s0, dict) and s0.get("exists") and sha_after == s0.get("sha256"))
-                after_text = rp.read_text(encoding="utf-8-sig", errors="replace")
-                if reverted or not _is_nontrivial_edit(prev_text, after_text, rp.suffix.lower()):
+            else:
+                if ledger["corrupt_files"].pop(k, None) is not None:
+                    ledger_dirty = True
+                if not is_ext_art and rp.is_file() and rp.suffix.lower() in _STRUCTURAL_EXTS:
+                    reverted = bool(isinstance(s0, dict) and s0.get("exists") and sha_after == s0.get("sha256"))
+                    after_text = rp.read_text(encoding="utf-8-sig", errors="replace")
+                    if reverted or not _is_nontrivial_edit(prev_text, after_text, rp.suffix.lower()):
+                        if ledger["unjudged_edits"].pop(k, None) is not None:
+                            ledger_dirty = True
+                        if _maybe_reset_judge_rounds(ledger):
+                            ledger_dirty = True
+                    elif ledger["judged_hashes"].get(k) != sha_after or not sha_after:
+                        ledger["judged_hashes"].pop(k, None)
+                        ledger["unjudged_edits"][k] = sha_after
+                        ledger["pending_judge"] = None
+                        ledger["staged_judge"] = None
+                        ledger_dirty = True
+                elif not is_ext_art and not rp.exists() and isinstance(s0, dict) and not s0.get("exists"):
                     if ledger["unjudged_edits"].pop(k, None) is not None:
                         ledger_dirty = True
-                elif ledger["judged_hashes"].get(k) != sha_after or not sha_after:
-                    ledger["judged_hashes"].pop(k, None)
-                    ledger["unjudged_edits"][k] = sha_after
-                    ledger_dirty = True
-            elif not is_ext_art and not rp.exists() and isinstance(s0, dict) and not s0.get("exists"):
-                if ledger["unjudged_edits"].pop(k, None) is not None:
-                    ledger_dirty = True
+                    if _maybe_reset_judge_rounds(ledger):
+                        ledger_dirty = True
+
+        if errors:
+            detail = " | ".join(errors)[:500]
+            if harness == "antigravity":
+                ledger["pending_post_warning"] = detail
+            _write_ledger_unlocked(cwd, sid, ledger, fp=target)
+        else:
+            if not ledger["corrupt_files"] and ledger.get("pending_post_warning"):
+                ledger["pending_post_warning"] = ""
+                ledger_dirty = True
+            if ledger_dirty:
+                _write_ledger_unlocked(cwd, sid, ledger, fp=target)
 
     if errors:
         detail = " | ".join(errors)[:500]
-        if harness == "antigravity":
-            ledger["pending_post_warning"] = detail
-        _save_ledger(cwd, sid, ledger)
         if harness == "copilot":
             print(json.dumps({"additionalContext": detail}, ensure_ascii=False))
         elif harness == "claude":
@@ -664,12 +961,6 @@ def _handle_post_tool_use(payload: dict, harness: str) -> None:
         else:
             print("{}")
         sys.exit(0)
-
-    if not ledger["corrupt_files"] and ledger.get("pending_post_warning"):
-        ledger["pending_post_warning"] = ""
-        ledger_dirty = True
-    if ledger_dirty:
-        _save_ledger(cwd, sid, ledger)
     print("{}")
     sys.exit(0)
 
@@ -724,10 +1015,14 @@ def _pop_pending_hints(cwd: Path, sid: str) -> list[str]:
 def _handle_post_invocation(payload: dict) -> None:
     cwd, sid, warnings = hs.resolve_cwd(payload), hs.session_id(payload), []
     for fp, ledger in hs.find_matching_ledgers(cwd, sid):
-        if w := str(ledger.get("pending_post_warning") or "").strip():
-            warnings.append(w)
-            ledger["pending_post_warning"] = ""
-            _save_ledger(Path(str(ledger.get("cwd") or cwd)), str(ledger.get("session_id") or sid), ledger, fp=fp)
+        l_cwd = Path(str(ledger.get("cwd") or cwd))
+        l_sid = str(ledger.get("session_id") or sid)
+        with hs.file_lock(fp.with_suffix(".lock")):
+            fresh = _load_ledger_from_path(fp, l_cwd, l_sid)
+            if w := str(fresh.get("pending_post_warning") or "").strip():
+                warnings.append(w)
+                fresh["pending_post_warning"] = ""
+                _write_ledger_unlocked(l_cwd, l_sid, fresh, fp=fp)
     hints = _pop_pending_hints(cwd, sid)
     if warnings:
         steps: list[dict] = [{"userMessage": " | ".join(warnings)[:500]}]
@@ -753,19 +1048,23 @@ def _judge_verdict_is_pass(payload: dict, force_mark: bool, argv: list[str] | No
         or payload.get("subagentType") or payload.get("agentType")
         or payload.get("agent_type") or payload.get("name") or ""
     ).lower()
-    if agent_name and "blind-mcp-judge" not in agent_name:
+    if not _is_exact_judge_name(agent_name):
         return False
 
     chunks = [c for k in ("verdict", "last_assistant_message", "response", "lastMessage", "output", "result", "summary", "toolResult") if payload.get(k) is not None for c in hs.iter_strings(payload.get(k))]
     source_txt = "\n".join(c for c in chunks if str(c).strip())
     if not source_txt:
         tp = payload.get("agent_transcript_path") or payload.get("agentTranscriptPath") or payload.get("transcriptPath") or payload.get("transcript_path")
-        if isinstance(tp, str) and tp.strip() and Path(tp.strip()).is_file():
+        if isinstance(tp, str) and tp.strip() and not tp.strip().startswith(("\\\\", "//")):
             try:
-                source_txt = Path(tp.strip()).read_text(encoding="utf-8", errors="replace")
+                tp_path = Path(tp.strip())
+                if not hs.is_symlink_or_reparse(tp_path) and not hs.is_symlink_or_reparse(tp_path.parent):
+                    import stat as _stat
+                    if tp_path.exists() and _stat.S_ISREG(os.lstat(tp_path).st_mode):
+                        source_txt = tp_path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 source_txt = ""
-    if not source_txt.strip() or (not agent_name and "blind-mcp-judge" not in source_txt.lower()):
+    if not source_txt.strip():
         return False
 
     if isinstance(raw_v := payload.get("verdict"), str) and raw_v.strip():
@@ -806,23 +1105,32 @@ def _handle_subagent_stop_or_mark(payload: dict, force_mark: bool, argv: list[st
         sys.exit(0)
     cwd, sid = hs.resolve_cwd(payload), hs.session_id(payload)
     for fp, ledger in hs.find_matching_ledgers(cwd, sid):
-        changed = False
-        for k in list(ledger.get("unjudged_edits", {}).keys()):
-            rp, s0 = Path(k), ledger["state0"].get(k)
-            prev_text = s0.get("content") if isinstance(s0, dict) else None
-            if rp.is_file() and _check_file_structure(rp, prev_text=prev_text, rel_label=rp.name) is None:
-                ledger["judged_hashes"][k] = _sha256_file(rp)
-                ledger["unjudged_edits"].pop(k, None)
-                ledger["corrupt_files"].pop(k, None)
+        l_cwd = Path(str(ledger.get("cwd") or cwd))
+        l_sid = str(ledger.get("session_id") or sid)
+        with hs.file_lock(fp.with_suffix(".lock")):
+            fresh = _load_ledger_from_path(fp, l_cwd, l_sid)
+            changed = False
+            for k in list(fresh.get("unjudged_edits", {}).keys()):
+                rp, s0 = Path(k), fresh["state0"].get(k)
+                prev_text = s0.get("content") if isinstance(s0, dict) else None
+                if rp.is_file() and _check_file_structure(rp, prev_text=prev_text, rel_label=rp.name) is None:
+                    fresh["judged_hashes"][k] = _sha256_file(rp)
+                    fresh["unjudged_edits"].pop(k, None)
+                    fresh["corrupt_files"].pop(k, None)
+                    changed = True
+                elif not rp.exists():
+                    fresh["unjudged_edits"].pop(k, None)
+                    changed = True
+            if not fresh.get("corrupt_files") and fresh.get("pending_post_warning"):
+                fresh["pending_post_warning"] = ""
                 changed = True
-            elif not rp.exists():
-                ledger["unjudged_edits"].pop(k, None)
+            if changed:
+                fresh["pending_judge"] = None
+                fresh["staged_judge"] = None
+            if _maybe_reset_judge_rounds(fresh):
                 changed = True
-        if not ledger.get("corrupt_files") and ledger.get("pending_post_warning"):
-            ledger["pending_post_warning"] = ""
-            changed = True
-        if changed:
-            _save_ledger(Path(str(ledger.get("cwd") or cwd)), str(ledger.get("session_id") or sid), ledger, fp=fp)
+            if changed:
+                _write_ledger_unlocked(l_cwd, l_sid, fresh, fp=fp)
     print("{}")
     sys.exit(0)
 
@@ -853,16 +1161,26 @@ def main() -> None:
     harness, agy_runtime = hs.detect_harness(payload, argv), hs.is_agy_runtime(payload, argv)
     ev = str(payload.get("hookEventName") or payload.get("hook_event_name") or "").lower()
 
-    if "--mark-judged" in argv:
-        _handle_subagent_stop_or_mark(payload, force_mark=True, argv=argv)
-    elif "--subagent-stop" in argv or ev == "subagentstop":
-        _handle_subagent_stop_or_mark(payload, force_mark=False, argv=argv)
-    elif "--post-invocation" in argv or ev == "postinvocation":
-        _handle_post_invocation(payload)
-    elif "--post-tool-use" in argv or ev == "posttooluse":
-        _handle_post_tool_use(payload, harness)
-    else:
-        _handle_pre_tool_use(payload, harness, agy_runtime)
+    try:
+        if "--mark-judged" in argv:
+            _handle_subagent_stop_or_mark(payload, force_mark=True, argv=argv)
+        elif "--subagent-stop" in argv or ev == "subagentstop":
+            _handle_subagent_stop_or_mark(payload, force_mark=False, argv=argv)
+        elif "--post-invocation" in argv or ev == "postinvocation":
+            _handle_post_invocation(payload)
+        elif "--post-tool-use" in argv or ev == "posttooluse":
+            _handle_post_tool_use(payload, harness)
+        else:
+            _handle_pre_tool_use(payload, harness, agy_runtime)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        mode = "pre" if is_pre else (ev or "post")
+        print(f"[ERROR] verification_gate_hook ({mode}): {type(exc).__name__}: {exc}", file=sys.stderr)
+        if is_pre:
+            hs.emit_pre_deny(harness, f"Blocked by verification_gate_hook: internal error ({type(exc).__name__}).")
+        print("{}")
+        sys.exit(0)
 
 
 if __name__ == "__main__":

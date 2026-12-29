@@ -63,6 +63,7 @@ _SKIP_PY_PARTS = frozenset({".venv", "venv", ".pytest_cache", "__pycache__", "no
 _FAIL_LINE_RE = re.compile(r"(?:FAILED|ERROR|AssertionError|SyntaxError|Traceback|^\s*E\s{2,}|\d+\s+failed)")
 _STOP_WALL_BUDGET_S = 13.5
 _RETRY_TTL_S = 1800.0
+_MAX_STOP_BLOCKS = 5
 
 
 def _compact_output(stdout_txt: str, stderr_txt: str, test_mode: bool = False) -> str:
@@ -248,7 +249,12 @@ def _emit_stop_allow(payload: dict | None, argv: list[str]) -> None:
     sys.exit(0)
 
 
-def _check_verification_ledger(cwd: Path, sid: str, extra_roots: list[Path] | None = None) -> list[str]:
+def _check_verification_ledger(
+    cwd: Path,
+    sid: str,
+    extra_roots: list[Path] | None = None,
+    payload: dict | None = None,
+) -> list[str]:
     vgh = None
     try:
         import verification_gate_hook as vgh  # noqa: E402
@@ -257,8 +263,13 @@ def _check_verification_ledger(cwd: Path, sid: str, extra_roots: list[Path] | No
 
     errs: list[str] = []
     for fp, ledger in hs.find_matching_ledgers(cwd, sid, extra_roots=extra_roots):
-        if vgh is not None and vgh.reconcile_ledger(ledger):
-            vgh._save_ledger(Path(str(ledger.get("cwd") or cwd)), str(ledger.get("session_id") or sid), ledger, fp=fp)
+        l_cwd = Path(str(ledger.get("cwd") or cwd))
+        l_sid = str(ledger.get("session_id") or sid)
+        if vgh is not None:
+            with hs.file_lock(fp.with_suffix(".lock")):
+                ledger = vgh._load_ledger_from_path(fp, l_cwd, l_sid)
+                if vgh.reconcile_ledger(ledger):
+                    vgh._write_ledger_unlocked(l_cwd, l_sid, ledger, fp=fp)
         state0 = ledger.get("state0") or {}
         corrupt = ledger.get("corrupt_files") or {}
         unjudged = ledger.get("unjudged_edits") or {}
@@ -285,8 +296,22 @@ def _check_verification_ledger(cwd: Path, sid: str, extra_roots: list[Path] | No
         if isinstance(unjudged, dict) and unjudged:
             active_unjudged = [k for k in unjudged.keys() if k not in cleared_unjudged]
             if active_unjudged:
-                names = ", ".join(Path(p).name for p in active_unjudged[:3])
-                errs.append(f"Unjudged edit(s) [{names}] require blind-mcp-judge PASS")
+                j_status, j_detail = "NONE", ""
+                if vgh is not None:
+                    j_status, j_detail = vgh.reconcile_antigravity_judge(payload or {}, ledger, l_cwd, l_sid, fp=fp)
+                    active_unjudged = [k for k in (ledger.get("unjudged_edits") or {}).keys() if k not in cleared_unjudged]
+                if active_unjudged:
+                    if vgh is not None and j_status not in ("PASS", "PENDING") and int(ledger.get("judge_rounds") or 0) >= vgh._max_judge_rounds():
+                        print(
+                            f"[WARN] stop_quality_hook: judge circuit breaker ({ledger.get('judge_rounds')} rounds) reached; escalating to user.",
+                            file=sys.stderr,
+                        )
+                    else:
+                        names = ", ".join(Path(p).name for p in active_unjudged[:3])
+                        if j_status in ("FAIL", "PENDING", "STALE"):
+                            errs.append(f"Unjudged edit(s) [{names}]: {j_detail}")
+                        else:
+                            errs.append(f"Unjudged edit(s) [{names}] require blind-mcp-judge PASS")
     return errs
 
 
@@ -297,25 +322,31 @@ def _should_cap_retry(payload: dict, ledger_scope: Path, harness: str, failure_d
     conv_hash = hashlib.sha256(f"{harness}|{ledger_scope.resolve()}|{conv_id or 'default'}".encode("utf-8")).hexdigest()[:16]
     state_file = state_dir / f"stop_retry_{conv_hash}.json"
     now = time.time()
-    blocked: dict[str, float] = {}
-    turn_count = 0
-    if state_file.is_file():
-        try:
-            raw = json.loads(state_file.read_text(encoding="utf-8"))
-            raw_blocked = raw.get("blocked") if isinstance(raw, dict) else None
-            if isinstance(raw_blocked, dict):
-                for k, v in raw_blocked.items():
-                    if isinstance(v, (int, float)) and (now - float(v)) < _RETRY_TTL_S:
-                        blocked[str(k)] = float(v)
-            if isinstance(raw, dict) and isinstance(raw.get("turns"), int):
-                turn_count = int(raw["turns"])
-        except Exception:
-            blocked = {}
-    if failure_digest in blocked:
-        return True
-    blocked[failure_digest] = now
-    kept = dict(sorted(blocked.items(), key=lambda kv: kv[1])[-32:])
-    state_file.write_text(json.dumps({"blocked": kept, "turns": turn_count + 1}, ensure_ascii=False), encoding="utf-8")
+    with hs.file_lock(state_file.with_suffix(".lock")):
+        blocked: dict[str, float] = {}
+        turn_count = 0
+        if state_file.is_file():
+            try:
+                raw = json.loads(state_file.read_text(encoding="utf-8"))
+                raw_blocked = raw.get("blocked") if isinstance(raw, dict) else None
+                if isinstance(raw_blocked, dict):
+                    for k, v in raw_blocked.items():
+                        if isinstance(v, (int, float)) and (now - float(v)) < _RETRY_TTL_S:
+                            blocked[str(k)] = float(v)
+                if isinstance(raw, dict) and isinstance(raw.get("turns"), int) and not isinstance(raw.get("turns"), bool):
+                    turn_count = int(raw["turns"])
+            except Exception as exc:
+                print(f"[WARN] stop_retry read error: {exc}", file=sys.stderr)
+                blocked = {}
+        if failure_digest in blocked:
+            print(f"[WARN] stop_quality_hook retry-cap hit for digest {failure_digest}", file=sys.stderr)
+            return True
+        if turn_count >= _MAX_STOP_BLOCKS:
+            print(f"[WARN] stop_quality_hook max blocks ({_MAX_STOP_BLOCKS}) reached for conv {conv_hash}", file=sys.stderr)
+            return True
+        blocked[failure_digest] = now
+        kept = dict(sorted(blocked.items(), key=lambda kv: kv[1])[-32:])
+        hs.atomic_write_json(state_file, {"blocked": kept, "turns": turn_count + 1})
     return False
 
 
@@ -343,23 +374,33 @@ def main() -> None:
         if proj_root is not None:
             failures.extend(_run_checks(proj_root))
         extra = [proj_root] if (proj_root is not None and proj_root != cwd_path) else []
-        failures.extend(_check_verification_ledger(cwd_path, sid, extra_roots=extra))
-    except Exception:
+        failures.extend(_check_verification_ledger(cwd_path, sid, extra_roots=extra, payload=payload))
+    except Exception as exc:
+        print(f"[ERROR] stop_quality_hook failed open: {type(exc).__name__}: {exc}", file=sys.stderr)
         _emit_stop_allow(payload, argv)
 
     if not failures:
         _emit_stop_allow(payload, argv)
 
-    reason = " | ".join(failures)[:500]
+    full_reason = " | ".join(failures)
+    # Prioritize verification/judge failures ahead of verbose docs/pytest output so [:500] never drops STALE/sub_conv_id.
+    ledger_fails = [f for f in failures if f.startswith(("Unjudged edit(s)", "Structural verification error:"))]
+    other_fails = [f for f in failures if f not in ledger_fails]
+    if ledger_fails and other_fails:
+        led_part = " | ".join(ledger_fails)[:260]
+        rem = max(0, 500 - len(led_part) - 3)
+        reason = f"{led_part} | {' | '.join(other_fails)[:rem]}" if rem > 0 else led_part
+    else:
+        reason = full_reason[:500]
     harness = hs.detect_harness(payload, argv)
     ledger_scope = proj_root if proj_root is not None else cwd_path
-    norm_reason = re.sub(r"\btimed out after \d+(?:\.\d+)?s\b", "timed out", reason)
-    failure_digest = hashlib.sha256(norm_reason.encode("utf-8")).hexdigest()[:16]
+    norm_full = re.sub(r"\btimed out after \d+(?:\.\d+)?s\b", "timed out", full_reason)
+    failure_digest = hashlib.sha256(norm_full.encode("utf-8")).hexdigest()[:16]
     try:
         if _should_cap_retry(payload, ledger_scope, harness, failure_digest):
             _emit_stop_allow(payload, argv)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] stop_quality_hook retry-cap error: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     if harness == "copilot":
         print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))

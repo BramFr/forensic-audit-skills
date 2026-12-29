@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from typing import Annotated, Any
@@ -42,7 +43,27 @@ with contextlib.redirect_stdout(sys.stderr):
 mcp = FastMCP("context-compressor")
 
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-_FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+
+
+def _fence_open(ln: str) -> tuple[str, int] | None:
+    """Return (fence_char, fence_len) for a valid CommonMark §4.5 opening fence line."""
+    m = _FENCE_RE.match(ln)
+    if not m:
+        return None
+    tok = m.group(1)
+    if tok[0] == "`" and "`" in ln[m.end():]:
+        return None
+    return tok[0], len(tok)
+
+
+def _fence_close(ln: str, fchar: str, flen: int) -> bool:
+    """Return True iff ln closes an active CommonMark §4.5 code fence."""
+    m = _FENCE_RE.match(ln)
+    if not m:
+        return False
+    tok = m.group(1)
+    return tok[0] == fchar and len(tok) >= flen and not ln[m.end():].strip(" \t")
 _UNESCAPED_PIPE_RE = re.compile(r"(?<!\\)\|")
 _TABLE_SEP_CELL_RE = re.compile(r"^(:?)-{2,}(:?)$")
 _SCALAR_TYPES = (str, int, float, bool)
@@ -84,7 +105,7 @@ class CompressContextInput(BaseModel):
     file_path: str | list[str] = Field(
         validation_alias=AliasChoices("file_path", "paths", "files", "path", "file", "filepath"),
         description=(
-            "Relative/absolute path, list of 1..10 paths (file_path=[...]), 'skill-tree'/'library-tree', or 'skill:<node>'/'library:<target>' (L0+leaf) "
+            "Relative/absolute path, list of 1..10 paths (file_path=[...]), 'skill-tree'/'library-tree'/'domain-tree', or 'skill:<node>'/'library:<target>'/'domain:<name>' (L0+leaf) "
             "for workspace .md/.txt/.json/.py/.ts/.js/.yaml/.toml/.csv files or directories."
         ),
     )
@@ -131,22 +152,53 @@ _RAW_RANGE_TOKEN_RE = re.compile(r"^L?(\d+)(?:\s*-\s*L?(\d+))?$", re.IGNORECASE)
 _DIR_MAX_BYTES = 10_240
 
 
-def _parse_roots(workspace_root: str | None) -> list[Path]:
+def _part_has_real_prefix(p: Path) -> bool:
+    """Return True if p exists/is reparse or has an explicit existing/reparse ancestor prefix."""
+    if p.is_dir() or _is_reparse_or_symlink(p):
+        return True
+    if p.is_absolute():
+        cur = p.parent
+        while cur != cur.parent:
+            if _is_reparse_or_symlink(cur) or cur.is_dir():
+                return True
+            cur = cur.parent
+        return False
+    if len(p.parts) < 2:
+        return False
+    acc = Path(p.parts[0])
+    if _is_reparse_or_symlink(acc) or acc.is_dir():
+        return True
+    for part in p.parts[1:-1]:
+        acc = acc / part
+        if _is_reparse_or_symlink(acc) or acc.is_dir():
+            return True
+    return False
+
+
+def _parse_roots_raw(workspace_root: str | None) -> list[Path]:
     roots: list[Path] = []
     if workspace_root and workspace_root.strip():
         for chunk in workspace_root.split(os.pathsep):
             chunk = chunk.strip()
             if not chunk:
                 continue
-            if "," in chunk and not Path(chunk).exists():
+            chunk_p = Path(chunk)
+            is_chunk_link = chunk_p.is_symlink() or (
+                callable(getattr(chunk_p, "is_junction", None)) and chunk_p.is_junction()
+            )
+            if "," in chunk and not chunk_p.exists() and not is_chunk_link:
                 parts = [p.strip() for p in chunk.split(",") if p.strip()]
-                if parts and all(Path(p).is_dir() for p in parts):
-                    roots.extend(Path(p).resolve() for p in parts)
+                if len(parts) >= 2 and all(_part_has_real_prefix(Path(p)) for p in parts):
+                    roots.extend(Path(p) for p in parts)
                     continue
-            roots.append(Path(chunk).resolve())
+            roots.append(Path(chunk))
     if not roots:
-        roots = [Path.cwd().resolve()]
+        roots = [Path.cwd()]
     return roots
+
+
+def _parse_roots(workspace_root: str | None) -> list[Path]:
+    return [p.resolve() for p in _parse_roots_raw(workspace_root)]
 
 
 def _is_docs_archive_path(target: Path, root: Path | None = None) -> bool:
@@ -222,15 +274,22 @@ def _compress_directory(
     file_path: str,
     filter_query: str | None,
     include_brief: bool = True,
+    workspace_root: str | None = None,
 ) -> str:
-    md_items: list[tuple[str, Path]] = []
+    md_items: list[tuple[str, Path, Path]] = []
     seen_files: set[Path] = set()
     multi_root = len({r for r, _ in dir_targets}) > 1
     root_names = [r.name for r, _ in dir_targets]
     dup_names = len(root_names) != len(set(root_names))
+    fp_path = Path(file_path)
     for idx_root, (root, folder) in enumerate(dir_targets):
         res_root = root.resolve()
-        for md in sorted(p for p in folder.rglob("*.md") if p.is_file()):
+        orig_folder = fp_path if fp_path.is_absolute() else (root / fp_path)
+        is_dom_dir = _is_domain_or_l0_path(orig_folder) or _is_domain_or_l0_path(folder)
+        if is_dom_dir and not _path_chain_safe(orig_folder):
+            return f"ERROR: Kan map '{file_path}' niet lezen: unsafe symlink or reparse point in path"
+        scan_folder = orig_folder if is_dom_dir else folder
+        for md in sorted(p for p in scan_folder.rglob("*.md") if p.is_file()):
             res_md = md.resolve()
             if not res_md.is_relative_to(res_root):
                 continue
@@ -243,17 +302,22 @@ def _compress_directory(
             if multi_root:
                 tag = f"root{idx_root + 1}_{root.name}" if dup_names else root.name
                 rel = f"{tag}/{rel}"
-            md_items.append((rel, res_md))
+            md_items.append((rel, md, res_md))
 
     if not md_items:
         return f"ERROR: Geen .md-bestanden gevonden in map '{file_path}'."
 
     terms = _extract_filter_terms(filter_query)
     entries: list[tuple[tuple[int, int, str], list[str]]] = []
-    for rel, md in md_items:
-        try:
-            text = md.read_text(encoding="utf-8-sig")
-        except Exception:
+    for rel, md, res_md in md_items:
+        if _is_virtual_or_protected_tree(md) or _is_virtual_or_protected_tree(res_md):
+            raw_err = _check_raw_roots_safe(workspace_root, rel)
+            if raw_err:
+                return raw_err
+        text, read_err = _read_if_protected(md, rel, res_path=res_md)
+        if text is None:
+            if _is_domain_or_l0_path(md) or _is_domain_or_l0_path(res_md):
+                return read_err or f"ERROR: Kan bestand '{rel}' niet lezen."
             continue
         fm_raw = _extract_frontmatter(text) or ""
         fm_title, fm_summary, fm_tags = "", "", ""
@@ -272,12 +336,16 @@ def _compress_directory(
 
         body = text.split("---", 2)[2] if fm_raw and text.lstrip().startswith("---") else text
         blocks: list[tuple[str, list[str]]] = []
-        cur_header, cur_rows, md_buf, in_fence = "", [], [], False
+        cur_header, cur_rows, md_buf, in_fence, fence_char, fence_len = "", [], [], False, "", 0
         for ln in body.splitlines():
-            if _FENCE_RE.match(ln):
-                in_fence = not in_fence
-                continue
-            if in_fence:
+            if not in_fence:
+                fo = _fence_open(ln)
+                if fo is not None:
+                    in_fence, fence_char, fence_len = True, fo[0], fo[1]
+                    continue
+            else:
+                if _fence_close(ln, fence_char, fence_len):
+                    in_fence = False
                 continue
             st = ln.strip()
             if _is_md_table_line(st):
@@ -1002,20 +1070,18 @@ def _strip_heavy_plan_sections(text: str) -> tuple[str, str | None]:
 
     lines = text.splitlines()
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     found_plan_headings = 0
     for line in lines:
-        fence_match = _FENCE_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker[0]
-            elif marker[0] == fence_marker and len(marker) >= 3:
-                in_fence = False
-                fence_marker = ""
-            continue
-        if in_fence:
+        if not in_fence:
+            fo = _fence_open(line)
+            if fo is not None:
+                in_fence, fence_char, fence_len = True, fo[0], fo[1]
+                continue
+        else:
+            if _fence_close(line, fence_char, fence_len):
+                in_fence, fence_char, fence_len = False, "", 0
             continue
         hm = _HEADING_RE.match(line)
         if hm and len(hm.group(1)) == 2:
@@ -1032,7 +1098,8 @@ def _strip_heavy_plan_sections(text: str) -> tuple[str, str | None]:
     kept_lines: list[str] = []
     omitted_labels: list[str] = []
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     active_section: str | None = None
     decisions_buf: list[str] = []
     scope_out_buf: list[str] = []
@@ -1066,15 +1133,19 @@ def _strip_heavy_plan_sections(text: str) -> tuple[str, str | None]:
         active_section = None
 
     for line in lines:
-        fence_match = _FENCE_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker[0]
-            elif marker[0] == fence_marker and len(marker) >= 3:
-                in_fence = False
-                fence_marker = ""
+        if not in_fence:
+            fo = _fence_open(line)
+            if fo is not None:
+                in_fence, fence_char, fence_len = True, fo[0], fo[1]
+                if active_section is None:
+                    kept_lines.append(line)
+                continue
+        else:
+            if _fence_close(line, fence_char, fence_len):
+                in_fence, fence_char, fence_len = False, "", 0
+                if active_section is None:
+                    kept_lines.append(line)
+                continue
             if active_section is None:
                 kept_lines.append(line)
             continue
@@ -1159,20 +1230,18 @@ def _strip_heavy_plan_sections(text: str) -> tuple[str, str | None]:
 def _extract_markdown_headings(text: str) -> str | None:
     lines = text.splitlines()
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     headings: list[str] = []
     for idx, line in enumerate(lines, start=1):
-        fence_match = _FENCE_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker[0]
-            elif marker[0] == fence_marker and len(marker) >= 3:
-                in_fence = False
-                fence_marker = ""
-            continue
-        if in_fence:
+        if not in_fence:
+            fo = _fence_open(line)
+            if fo is not None:
+                in_fence, fence_char, fence_len = True, fo[0], fo[1]
+                continue
+        else:
+            if _fence_close(line, fence_char, fence_len):
+                in_fence, fence_char, fence_len = False, "", 0
             continue
         if _HEADING_RE.match(line):
             headings.append(f"L{idx}: {line.strip()}")
@@ -1192,22 +1261,19 @@ def _extract_markdown_section_range(
         return None
 
     in_fence = False
-    fence_marker = ""
+    fence_char = ""
+    fence_len = 0
     headings: list[tuple[int, int, str]] = []
 
     for idx, line in enumerate(lines):
-        fence_match = _FENCE_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_marker = marker[0]
-            elif marker[0] == fence_marker and len(marker) >= 3:
-                in_fence = False
-                fence_marker = ""
-            continue
-
-        if in_fence:
+        if not in_fence:
+            fo = _fence_open(line)
+            if fo is not None:
+                in_fence, fence_char, fence_len = True, fo[0], fo[1]
+                continue
+        else:
+            if _fence_close(line, fence_char, fence_len):
+                in_fence, fence_char, fence_len = False, "", 0
             continue
 
         heading_match = _HEADING_RE.match(line)
@@ -1526,24 +1592,19 @@ def _compact_markdown_or_text(
             table_buffer = []
 
     for line in lines[idx:]:
-        fence_match = _FENCE_RE.match(line)
-        if fence_match:
-            _flush_table_buffer()
-            active_dsv_cols = 0
-            marker = fence_match.group(1)
-            if not in_fence:
-                in_fence = True
-                fence_char = marker[0]
-                fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
-                in_fence = False
-                fence_char = ""
-                fence_len = 0
+        if not in_fence:
+            fo = _fence_open(line)
+            if fo is not None:
+                _flush_table_buffer()
+                active_dsv_cols = 0
+                in_fence, fence_char, fence_len = True, fo[0], fo[1]
+                blank_streak = 0
+                out.append(line)
+                continue
+        else:
+            if _fence_close(line, fence_char, fence_len):
+                in_fence, fence_char, fence_len = False, "", 0
             blank_streak = 0
-            out.append(line)
-            continue
-
-        if in_fence:
             out.append(line)
             continue
 
@@ -1776,33 +1837,97 @@ _SKILL_TREE_NODES: dict[str, tuple[str, str, str]] = {
 }
 
 
+def _safe_resolve_dir(cand: Path) -> Path | None:
+    """Resolve directory only if both candidate and resolved path chains contain no symlinks/junctions."""
+    if not _path_chain_safe(cand):
+        return None
+    try:
+        res = cand.resolve()
+    except OSError:
+        return None
+    return res if _path_chain_safe(res) else None
+
+
+def _check_raw_roots_safe(v_root: str | None, label: str) -> str | None:
+    """Fail closed if any unresolved workspace root contains a symlink or NTFS junction."""
+    if not (v_root and v_root.strip()):
+        return None
+    for raw_root in _parse_roots_raw(v_root):
+        if not _path_chain_safe(raw_root):
+            return f"ERROR: Kan '{label}' niet lezen: unsafe symlink or reparse point in path"
+    return None
+
+
+def _is_virtual_or_protected_tree(path: Path) -> bool:
+    """Return True when path targets domain-skills/, l0-kernel-invariants.md, library/, or skills/."""
+    return _is_domain_or_l0_path(path) or any(p.lower() in ("library", "skills") for p in path.parts)
+
+
+def _touches_protected_target(
+    v_file_path: str,
+    v_root: str | None,
+    targets: list[tuple[Path, Path]],
+) -> bool:
+    return (
+        _is_virtual_or_protected_tree(Path(v_file_path))
+        or any(_is_virtual_or_protected_tree(r) or _is_virtual_or_protected_tree(t) for r, t in targets)
+        or any(_is_virtual_or_protected_tree(rr) for rr in _parse_roots_raw(v_root))
+    )
+
+
+def _assert_no_root_junctions(
+    v_root: str | None,
+    subdir: str,
+    rel_checks: tuple[Path | str, ...] = (),
+) -> str | None:
+    """Fail closed if an explicit workspace_root contains a junction/symlink at root, subdir, or any checked prefix."""
+    if not (v_root and v_root.strip()):
+        return None
+    for raw_root in _parse_roots_raw(v_root):
+        if not _path_chain_safe(raw_root):
+            return f"ERROR: Kan map '{subdir}' niet lezen: unsafe symlink or reparse point in path"
+        cand_dirs = [raw_root / subdir]
+        if raw_root.name.lower() == subdir.lower():
+            cand_dirs.append(raw_root)
+        for d in cand_dirs:
+            if d.exists() or _is_reparse_or_symlink(d):
+                if not _path_chain_safe(d):
+                    return f"ERROR: Kan map '{subdir}' niet lezen: unsafe symlink or reparse point in path"
+                for rel in rel_checks:
+                    cur = d
+                    for part in Path(rel).parts:
+                        cur = cur / part
+                        if (cur.exists() or _is_reparse_or_symlink(cur)) and not _path_chain_safe(cur):
+                            return f"ERROR: Kan bestand '{Path(rel).name}' niet lezen: unsafe symlink or reparse point in path"
+    return None
+
+
 def _find_skills_root(workspace_root: str | None) -> Path | None:
     """Locate skills/ root containing docs-first-planner/references/tree/."""
     candidates: list[Path] = []
     for root in _parse_roots(workspace_root):
         candidates.append(root / "skills")
-        if root.name == "skills":
+        if root.name.lower() == "skills":
             candidates.append(root)
-    cur = Path.cwd().resolve()
-    for _ in range(6):
-        candidates.append(cur / "skills")
-        if cur.parent == cur:
-            break
-        cur = cur.parent
+    if not (workspace_root and workspace_root.strip()):
+        cur = Path.cwd().resolve()
+        for _ in range(6):
+            candidates.append(cur / "skills")
+            if cur.parent == cur:
+                break
+            cur = cur.parent
     repo_guess = Path(__file__).resolve().parents[2] / "skills"
     candidates.append(repo_guess)
     candidates.append(Path.home() / ".gemini" / "config" / "skills")
 
     seen: set[Path] = set()
     for cand in candidates:
-        try:
-            res = cand.resolve()
-        except Exception:
-            continue
-        if res in seen:
+        res = _safe_resolve_dir(cand)
+        if res is None or res in seen:
             continue
         seen.add(res)
-        if (res / _SKILL_TREE_L0_REL).is_file():
+        l0 = res / _SKILL_TREE_L0_REL
+        if l0.is_file() and _path_chain_safe(l0):
             return res
     return None
 
@@ -1902,6 +2027,10 @@ def _resolve_skill_tree_target(
             False,
             None,
         )
+    rel_leaf, _, _ = _SKILL_TREE_NODES[node_id]
+    j_err = _assert_no_root_junctions(v_root, "skills", (rel_leaf, _SKILL_TREE_L0_REL))
+    if j_err:
+        return j_err, False, None
     skills_root = _find_skills_root(v_root)
     if skills_root is None:
         return (
@@ -1910,12 +2039,16 @@ def _resolve_skill_tree_target(
             False,
             None,
         )
-    rel_leaf, _, _ = _SKILL_TREE_NODES[node_id]
     leaf_file = skills_root / rel_leaf
+    if _is_reparse_or_symlink(leaf_file):
+        return f"ERROR: Kan bestand '{rel_leaf}' niet lezen: unsafe symlink or reparse point in path", False, None
     if not leaf_file.is_file():
         return f"ERROR: Skill-tree leaf file missing for '{cleaned}': '{rel_leaf}'.", False, None
 
-    no_l0, err, leaf_comp = _extract_md_leaf(leaf_file.read_text(encoding="utf-8-sig"), v_section, cleaned, v_dsv, v_filter)
+    leaf_raw, leaf_err = _read_confined_file(leaf_file, skills_root, rel_leaf)
+    if leaf_raw is None:
+        return leaf_err or f"ERROR: Cannot read skill leaf '{rel_leaf}'.", False, None
+    no_l0, err, leaf_comp = _extract_md_leaf(leaf_raw, v_section, cleaned, v_dsv, v_filter)
     if err is not None:
         return err, False, None
 
@@ -1923,8 +2056,11 @@ def _resolve_skill_tree_target(
         leaf_hdr = f"# === skill:{node_id} ===\n"
         return f"{leaf_hdr}{_trim_utf8_lines(leaf_comp, max(256, _DIR_MAX_BYTES - len(leaf_hdr.encode('utf-8'))))}", False, None
 
+    l0_raw, l0_err = _read_screened_l0(skills_root)
+    if l0_raw is None:
+        return l0_err or "ERROR: Cannot read L0 invariants.", False, None
     l0_comp = _compact_markdown_or_text(
-        (skills_root / _SKILL_TREE_L0_REL).read_text(encoding="utf-8-sig"),
+        l0_raw,
         compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None,
     )
     l0_hdr = f"# === L0 Kernel Invariants (mandatory ancestor) ===\n{l0_comp}\n\n# === skill:{node_id} ===\n"
@@ -1949,46 +2085,72 @@ def _resolve_library_target(
         cands: list[Path] = []
         for root in _parse_roots(v_root):
             cands.append(root / "library")
-            if root.name == "library":
+            if root.name.lower() == "library":
                 cands.append(root)
-        cur = Path.cwd().resolve()
-        for _ in range(6):
-            cands.append(cur / "library")
-            if cur.parent == cur:
-                break
-            cur = cur.parent
+        if not (v_root and v_root.strip()):
+            cur = Path.cwd().resolve()
+            for _ in range(6):
+                cands.append(cur / "library")
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
         cands.extend([Path(__file__).resolve().parents[2] / "library", Path.home() / ".gemini" / "config" / "library"])
         seen: set[Path] = set()
         for c in cands:
-            try:
-                res = c.resolve()
-            except Exception:
+            res = _safe_resolve_dir(c)
+            if res is None or res in seen:
                 continue
-            if res not in seen:
-                seen.add(res)
-                if (res / "index.md").is_file() and (res / "registry.yaml").is_file():
-                    return res
+            seen.add(res)
+            idx_f, reg_f = res / "index.md", res / "registry.yaml"
+            if idx_f.is_file() and reg_f.is_file() and _path_chain_safe(idx_f) and _path_chain_safe(reg_f):
+                return res
         return None
 
     def _bundle_l0(body_text: str, no_l0: bool) -> str:
         if not no_l0:
+            l0_j = _assert_no_root_junctions(v_root, "skills", (_SKILL_TREE_L0_REL,))
+            if l0_j:
+                return l0_j
             sroot = _find_skills_root(v_root)
             if sroot is not None and (sroot / _SKILL_TREE_L0_REL).is_file():
+                l0_raw, l0_err = _read_screened_l0(sroot)
+                if l0_raw is None:
+                    return l0_err or "ERROR: Cannot read L0 invariants."
                 l0_comp = _compact_markdown_or_text(
-                    (sroot / _SKILL_TREE_L0_REL).read_text(encoding="utf-8-sig"),
+                    l0_raw,
                     compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None,
                 )
                 l0_hdr = f"# === L0 Kernel Invariants (mandatory ancestor) ===\n{l0_comp}\n\n"
                 return l0_hdr + _trim_utf8_lines(body_text, max(256, _DIR_MAX_BYTES - len(l0_hdr.encode("utf-8"))))
         return _trim_utf8_lines(body_text, _DIR_MAX_BYTES)
 
+    class _LibReadErr(RuntimeError):
+        pass
+
+    def _lib_read(path: Path) -> str:
+        txt, err = _read_confined_file(path, lib_root, path.name)
+        if txt is None:
+            raise _LibReadErr(err or f"ERROR: Kan bestand '{path.name}' niet lezen.")
+        return txt
+
     def _load_catalog(lib_root: Path) -> tuple[list[str], dict[str, list[str]], dict[str, dict[str, str]]]:
-        dir_cats = [d.name for d in sorted(lib_root.iterdir()) if d.is_dir() and not d.name.startswith(".") and (d / "index.md").is_file()]
+        dir_cats: list[str] = []
+        for d in sorted(lib_root.iterdir()):
+            if d.name.startswith("."):
+                continue
+            if _is_reparse_or_symlink(d):
+                raise _LibReadErr(f"ERROR: Kan map '{d.name}' niet lezen: unsafe symlink or reparse point in path")
+            if not d.is_dir():
+                continue
+            if _is_reparse_or_symlink(d / "index.md"):
+                raise _LibReadErr("ERROR: Kan bestand 'index.md' niet lezen: unsafe symlink or reparse point in path")
+            if (d / "index.md").is_file():
+                dir_cats.append(d.name)
         order_idx = {c: i for i, c in enumerate(_LIBRARY_CATEGORY_ORDER)}
         categories = sorted(dir_cats, key=lambda c: (order_idx.get(c, 999), c))
         reg_meta: dict[str, dict[str, str]] = {}
         in_skills, cur_row = False, None
-        for raw in (lib_root / "registry.yaml").read_text(encoding="utf-8-sig").splitlines():
+        for raw in _lib_read(lib_root / "registry.yaml").splitlines():
             st = raw.strip()
             if not st or st.startswith("#"):
                 continue
@@ -2013,101 +2175,575 @@ def _resolve_library_target(
         for cat in categories:
             cat_dir = lib_root / cat
             triggers: dict[str, str] = {}
-            for ln in (cat_dir / "index.md").read_text(encoding="utf-8-sig").splitlines():
+            for ln in _lib_read(cat_dir / "index.md").splitlines():
                 st = ln.strip()
                 if st and not st.startswith("#") and "|" in st:
                     parts = _UNESCAPED_PIPE_RE.split(st)
                     if len(parts) >= 5:
                         triggers[parts[0].strip().lower()] = parts[4].strip()
-            leaves = [p.stem.lower() for p in sorted(cat_dir.glob("*.md")) if p.stem.lower() not in ("index", "_policy")]
+            leaves: list[str] = []
+            leaf_names: dict[str, str] = {}
+            for p in sorted(cat_dir.glob("*.md")):
+                if _is_reparse_or_symlink(p):
+                    raise _LibReadErr(f"ERROR: Kan bestand '{p.name}' niet lezen: unsafe symlink or reparse point in path")
+                if p.stem.lower() not in ("index", "_policy"):
+                    sid_low = p.stem.lower()
+                    if sid_low in leaf_names:
+                        raise _LibReadErr(f"ERROR: Duplicate case-folded library leaf '{p.name}' in '{cat}'.")
+                    leaves.append(sid_low)
+                    leaf_names[sid_low] = p.name
             cat_skills[cat] = leaves
             for sid in leaves:
                 rm = reg_meta.get(sid, {})
+                actual_name = leaf_names[sid]
                 skill_meta[f"{cat}/{sid}"] = {
                     "id": sid, "category": cat, "gate": rm.get("gate", ""), "spdx": rm.get("spdx", ""),
                     "type": rm.get("type", ""), "repo": rm.get("repo", ""), "trigger_when": triggers.get(sid, ""),
-                    "leaf_hay": (cat_dir / f"{sid}.md").read_text(encoding="utf-8-sig").lower(),
+                    "leaf_file": actual_name,
+                    "leaf_hay": _lib_read(cat_dir / actual_name).lower(),
                 }
         return categories, cat_skills, skill_meta
 
+    j_err = _assert_no_root_junctions(v_root, "library", ("index.md", "registry.yaml", "upgrade-skill.md"))
+    if j_err:
+        return j_err, False, None
     lib_root = _find_lib_root()
     if lib_root is None:
         return f"ERROR: Library root not found for '{cleaned}' (expected library/index.md and library/registry.yaml).", False, None
 
-    if low == "library-tree":
-        comp = _compact_markdown_or_text(
-            (lib_root / "index.md").read_text(encoding="utf-8-sig"),
-            compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=v_filter,
-        )
-        return _trim_utf8_lines(comp, _LIBRARY_INDEX_MAX_BYTES), False, None
+    try:
+        if low == "library-tree":
+            comp = _compact_markdown_or_text(
+                _lib_read(lib_root / "index.md"),
+                compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=v_filter,
+            )
+            return _trim_utf8_lines(comp, _LIBRARY_INDEX_MAX_BYTES), False, None
 
-    spec = low[8:].strip()
-    if spec in ("upgrade", "upgrade-skill"):
-        upg_file = lib_root / "upgrade-skill.md"
-        if not upg_file.is_file():
-            return "ERROR: Missing library/upgrade-skill.md.", False, None
-        no_l0, err, leaf_comp = _extract_md_leaf(upg_file.read_text(encoding="utf-8-sig"), v_section, cleaned, v_dsv, v_filter)
+        spec = low[8:].strip()
+        if spec in ("upgrade", "upgrade-skill"):
+            upg_file = lib_root / "upgrade-skill.md"
+            if _is_reparse_or_symlink(upg_file):
+                return "ERROR: Kan bestand 'upgrade-skill.md' niet lezen: unsafe symlink or reparse point in path", False, None
+            if not upg_file.is_file():
+                return "ERROR: Missing library/upgrade-skill.md.", False, None
+            no_l0, err, leaf_comp = _extract_md_leaf(_lib_read(upg_file), v_section, cleaned, v_dsv, v_filter)
+            if err is not None:
+                return err, False, None
+            return _bundle_l0(f"# === library:upgrade ===\n{leaf_comp}", no_l0), False, None
+
+        categories, cat_skills, skill_meta = _load_catalog(lib_root)
+
+        if spec == "search":
+            terms = _extract_filter_terms(v_filter)
+            matched_rows: list[tuple[int, str]] = []
+            for key, meta in skill_meta.items():
+                hay = " ".join([key, meta["id"], meta["category"], meta["gate"], meta["spdx"], meta["type"], meta["trigger_when"], meta["leaf_hay"]]).lower()
+                if not terms or any(t in hay for t in terms):
+                    score = sum(1 for t in terms if t in hay) if terms else 1
+                    matched_rows.append((-score, f"library:{key}|{meta['category']}|{meta['gate']}|{meta['spdx']}|{meta['type']}|{meta['trigger_when']}"))
+            if not matched_rows:
+                return f"Geen library-skills gevonden voor '{v_filter}'. Beschikbare categorieen: {', '.join(categories)} (gebruik library-tree of library:search).", False, None
+            if terms:
+                matched_rows.sort(key=lambda it: it[0])
+            lines = ["# Skill-Library Search" + (f" (query: {v_filter})" if v_filter else " (all 14 skills)"), "#schema:target|category|gate|spdx|type|trigger_when", *(r for _, r in matched_rows)]
+            return _trim_utf8_lines("\n".join(lines), _DIR_MAX_BYTES), False, None
+
+        if spec in categories:
+            cat_dir = lib_root / spec
+            idx_comp = _compact_markdown_or_text(_lib_read(cat_dir / "index.md"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=v_filter)
+            pol_file = cat_dir / "_policy.md"
+            combined = f"# === library:{spec} ===\n{idx_comp}"
+            if _is_reparse_or_symlink(pol_file):
+                raise _LibReadErr(f"ERROR: Kan bestand '{pol_file.name}' niet lezen: unsafe symlink or reparse point in path")
+            if pol_file.is_file():
+                pol_comp = _compact_markdown_or_text(_lib_read(pol_file), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+                combined += f"\n\n# === library:{spec}/_policy ===\n{pol_comp}"
+            return _trim_utf8_lines(combined, _LIBRARY_CAT_MAX_BYTES), False, None
+
+        resolved_cat, resolved_skill = "", ""
+        if "/" in spec:
+            parts = spec.split("/")
+            if len(parts) == 2 and parts[0] in categories and parts[1] in cat_skills.get(parts[0], []):
+                resolved_cat, resolved_skill = parts[0], parts[1]
+        elif spec and spec not in ("index", "_policy"):
+            hits = [c for c in categories if spec in cat_skills.get(c, [])]
+            if len(hits) == 1:
+                resolved_cat, resolved_skill = hits[0], spec
+            elif len(hits) > 1:
+                return f"ERROR: Ambiguous library skill '{cleaned}'. Specify one of: {', '.join(f'library:{c}/{spec}' for c in hits)}", False, None
+
+        if not resolved_cat or not resolved_skill:
+            manifest = _compact_markdown_or_text(_lib_read(lib_root / "index.md"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+            return (
+                f"ERROR: Unknown library target '{cleaned}'. Categories: {', '.join(f'library:{c}' for c in categories)}. "
+                f"Skills: {', '.join(f'library:{k}' for k in skill_meta)}\n\n{manifest}",
+                False, None,
+            )
+
+        cat_dir = lib_root / resolved_cat
+        actual_leaf = skill_meta[f"{resolved_cat}/{resolved_skill}"]["leaf_file"]
+        no_l0, err, leaf_comp = _extract_md_leaf(_lib_read(cat_dir / actual_leaf), v_section, cleaned, v_dsv, v_filter)
         if err is not None:
             return err, False, None
-        return _bundle_l0(f"# === library:upgrade ===\n{leaf_comp}", no_l0), False, None
-
-    categories, cat_skills, skill_meta = _load_catalog(lib_root)
-
-    if spec == "search":
-        terms = _extract_filter_terms(v_filter)
-        matched_rows: list[tuple[int, str]] = []
-        for key, meta in skill_meta.items():
-            hay = " ".join([key, meta["id"], meta["category"], meta["gate"], meta["spdx"], meta["type"], meta["trigger_when"], meta["leaf_hay"]]).lower()
-            if not terms or any(t in hay for t in terms):
-                score = sum(1 for t in terms if t in hay) if terms else 1
-                matched_rows.append((-score, f"library:{key}|{meta['category']}|{meta['gate']}|{meta['spdx']}|{meta['type']}|{meta['trigger_when']}"))
-        if not matched_rows:
-            return f"Geen library-skills gevonden voor '{v_filter}'. Beschikbare categorieen: {', '.join(categories)} (gebruik library-tree of library:search).", False, None
-        if terms:
-            matched_rows.sort(key=lambda it: it[0])
-        lines = ["# Skill-Library Search" + (f" (query: {v_filter})" if v_filter else " (all 14 skills)"), "#schema:target|category|gate|spdx|type|trigger_when", *(r for _, r in matched_rows)]
-        return _trim_utf8_lines("\n".join(lines), _DIR_MAX_BYTES), False, None
-
-    if spec in categories:
-        cat_dir = lib_root / spec
-        idx_comp = _compact_markdown_or_text((cat_dir / "index.md").read_text(encoding="utf-8-sig"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=v_filter)
         pol_file = cat_dir / "_policy.md"
-        combined = f"# === library:{spec} ===\n{idx_comp}"
+        pol_block = ""
+        if _is_reparse_or_symlink(pol_file):
+            raise _LibReadErr(f"ERROR: Kan bestand '{pol_file.name}' niet lezen: unsafe symlink or reparse point in path")
         if pol_file.is_file():
-            pol_comp = _compact_markdown_or_text(pol_file.read_text(encoding="utf-8-sig"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
-            combined += f"\n\n# === library:{spec}/_policy ===\n{pol_comp}"
-        return _trim_utf8_lines(combined, _LIBRARY_CAT_MAX_BYTES), False, None
+            pol_comp = _compact_markdown_or_text(_lib_read(pol_file), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+            pol_block = f"# === library:{resolved_cat}/_policy ===\n{pol_comp}\n\n"
+        return _bundle_l0(f"{pol_block}# === library:{resolved_cat}/{resolved_skill} ===\n{leaf_comp}", no_l0), False, None
+    except _LibReadErr as exc:
+        return str(exc), False, None
 
-    resolved_cat, resolved_skill = "", ""
-    if "/" in spec:
-        parts = spec.split("/")
-        if len(parts) == 2 and parts[0] in categories and parts[1] in cat_skills.get(parts[0], []):
-            resolved_cat, resolved_skill = parts[0], parts[1]
-    elif spec and spec not in ("index", "_policy"):
-        hits = [c for c in categories if spec in cat_skills.get(c, [])]
-        if len(hits) == 1:
-            resolved_cat, resolved_skill = hits[0], spec
-        elif len(hits) > 1:
-            return f"ERROR: Ambiguous library skill '{cleaned}'. Specify one of: {', '.join(f'library:{c}/{spec}' for c in hits)}", False, None
 
-    if not resolved_cat or not resolved_skill:
-        manifest = _compact_markdown_or_text((lib_root / "index.md").read_text(encoding="utf-8-sig"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
-        return (
-            f"ERROR: Unknown library target '{cleaned}'. Categories: {', '.join(f'library:{c}' for c in categories)}. "
-            f"Skills: {', '.join(f'library:{k}' for k in skill_meta)}\n\n{manifest}",
-            False, None,
+_DOMAIN_KEBAB_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+_DOMAIN_SUBFILE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+_DOMAIN_INDEX_MAX_BYTES = 1200
+_DOMAIN_MAX_READ_BYTES = 256 * 1024
+_FILE_ATTR_REPARSE_POINT = 0x0400
+_WIN_RESERVED = frozenset({
+    "con", "prn", "aux", "nul",
+    *(f"com{i}" for i in range(1, 10)),
+    *(f"lpt{i}" for i in range(1, 10)),
+})
+
+
+def _is_reparse_or_symlink(path: Path) -> bool:
+    """Return True if path is a POSIX symlink or Windows NTFS junction/reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(path, "is_junction", None)
+        if callable(is_junc) and is_junc():
+            return True
+        st = os.lstat(path)
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        if getattr(st, "st_file_attributes", 0) & _FILE_ATTR_REPARSE_POINT:
+            return True
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _path_chain_safe(path: Path) -> bool:
+    """Return True iff every uncollapsed prefix from root to path contains no symlink/NTFS junction."""
+    if _SAFE_SANITIZE_MOD is not None and callable(getattr(_SAFE_SANITIZE_MOD, "path_chain_safe", None)):
+        return bool(_SAFE_SANITIZE_MOD.path_chain_safe(path))
+    try:
+        full = path if path.is_absolute() else (Path.cwd() / path)
+    except OSError:
+        return False
+    parts = full.parts
+    if not parts:
+        return False
+    acc = Path(parts[0])
+    if _is_reparse_or_symlink(acc):
+        return False
+    for part in parts[1:]:
+        acc = acc / part
+        if part not in (".", "..") and _is_reparse_or_symlink(acc):
+            return False
+    return True
+
+
+_SAFE_SANITIZE_MOD: Any | None = None
+
+
+def _load_safe_sanitize_mod() -> Any | None:
+    """Load canonical safe_sanitize.py from repo when present and chain-safe."""
+    try:
+        ss_path = Path(__file__).resolve().parents[2] / "skills" / "docs-first-planner" / "scripts" / "safe_sanitize.py"
+        if not ss_path.is_file():
+            print(f"[WARN] safe_sanitize unavailable (fail-closed): missing {ss_path}", file=sys.stderr)
+            return None
+        if not _path_chain_safe(ss_path):
+            print(f"[WARN] safe_sanitize unavailable (fail-closed): unsafe path chain for {ss_path}", file=sys.stderr)
+            return None
+        if ss_path.resolve().parent != ss_path.parent.resolve():
+            print(f"[WARN] safe_sanitize unavailable (fail-closed): resolved parent mismatch for {ss_path}", file=sys.stderr)
+            return None
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("fas_safe_sanitize_cc", ss_path)
+        if spec is None or spec.loader is None:
+            print(f"[WARN] safe_sanitize unavailable (fail-closed): missing spec/loader for {ss_path}", file=sys.stderr)
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception as exc:
+        sys.modules.pop("fas_safe_sanitize_cc", None)
+        print(f"[WARN] safe_sanitize unavailable (fail-closed): {exc}", file=sys.stderr)
+        return None
+
+
+_SAFE_SANITIZE_MOD = _load_safe_sanitize_mod()
+
+
+def _is_domain_or_l0_path(path: Path) -> bool:
+    """Return True when path targets domain-skills/** or l0-kernel-invariants.md."""
+    return any(p.lower() == "domain-skills" for p in path.parts) or path.name.lower() == "l0-kernel-invariants.md"
+
+
+def _domain_poison_match(text: str) -> bool:
+    """Screen domain skill text for prompt-injection payloads using canonical safe_sanitize (fail-closed)."""
+    if _SAFE_SANITIZE_MOD is not None and callable(getattr(_SAFE_SANITIZE_MOD, "poison_match", None)):
+        try:
+            return _SAFE_SANITIZE_MOD.poison_match(text) is not None
+        except Exception as exc:
+            print(f"[WARN] _domain_poison_match exception (fail-closed): {exc}", file=sys.stderr)
+            return True
+    return True
+
+
+def _read_screened_l0(sroot: Path) -> tuple[str | None, str | None]:
+    """Read and poison-screen l0-kernel-invariants.md via bounded nofollow read confined to sroot."""
+    l0_path = sroot / _SKILL_TREE_L0_REL
+    if not _path_chain_safe(l0_path):
+        return None, "ERROR: Cannot read L0 invariants (unsafe symlink or reparse point in path)."
+    try:
+        if not l0_path.resolve().is_relative_to(sroot.resolve()):
+            return None, "ERROR: Cannot read L0 invariants (outside skills root)."
+    except OSError as exc:
+        return None, f"ERROR: Cannot read L0 invariants ({exc})."
+    l0_raw, l0_err = _read_text_bounded_nofollow(l0_path)
+    if l0_err is not None or l0_raw is None:
+        return None, f"ERROR: Cannot read L0 invariants ({l0_err})."
+    if _domain_poison_match(l0_raw):
+        return None, "ERROR: Blocked unsafe prompt-injection pattern in L0 invariants."
+    return l0_raw, None
+
+
+def _read_confined_file(
+    path: Path,
+    root: Path,
+    label: str,
+    *,
+    screen_poison: bool = True,
+) -> tuple[str | None, str | None]:
+    """Read path strictly confined inside root via bounded nofollow read (zero symlinks/junctions/escapes)."""
+    if not _path_chain_safe(path):
+        return None, f"ERROR: Kan bestand '{label}' niet lezen: unsafe symlink or reparse point in path"
+    try:
+        res_file = path.resolve()
+        res_root = root.resolve()
+    except OSError as exc:
+        return None, f"ERROR: Kan bestand '{label}' niet lezen: {exc}"
+    if not res_file.is_relative_to(res_root):
+        return None, f"ERROR: Kan bestand '{label}' niet lezen: unsafe symlink or reparse point outside root"
+    raw_text, read_err = _read_text_bounded_nofollow(path)
+    if raw_text is None:
+        return None, f"ERROR: Kan bestand '{label}' niet lezen: {read_err}"
+    if (screen_poison or _is_domain_or_l0_path(path) or _is_domain_or_l0_path(res_file)) and _domain_poison_match(raw_text):
+        return None, f"ERROR: Blocked unsafe prompt-injection pattern in '{label}'."
+    return raw_text, None
+
+
+def _read_if_protected(
+    orig_path: Path,
+    label: str,
+    *,
+    encoding: str = "utf-8-sig",
+    res_path: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """Read file with bounded nofollow + poison screening whenever orig_path or its resolved target is protected."""
+    try:
+        resolved = res_path if res_path is not None else orig_path.resolve()
+    except OSError as exc:
+        return None, f"ERROR: Kan bestand '{label}' niet lezen: {exc}"
+    if _is_domain_or_l0_path(orig_path) or _is_domain_or_l0_path(resolved):
+        raw_text, read_err = _read_text_bounded_nofollow(orig_path, encoding=encoding)
+        if raw_text is None:
+            return None, f"ERROR: Kan bestand '{label}' niet lezen: {read_err}"
+        if _domain_poison_match(raw_text):
+            return None, f"ERROR: Blocked unsafe prompt-injection pattern in '{label}'."
+        return raw_text, None
+    try:
+        return orig_path.read_text(encoding=encoding), None
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"ERROR: Kan bestand '{label}' niet lezen: {exc}"
+
+
+def _read_text_bounded_nofollow(
+    path: Path,
+    max_bytes: int = _DOMAIN_MAX_READ_BYTES,
+    encoding: str = "utf-8-sig",
+) -> tuple[str | None, str | None]:
+    """Open regular non-symlink file with O_NOFOLLOW, verify via fstat, and read <= max_bytes."""
+    if not _path_chain_safe(path):
+        return None, "unsafe symlink or reparse point in path"
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        return None, f"cannot open file ({exc})"
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, "not a regular file"
+        if st.st_size > max_bytes:
+            return None, f"file exceeds {max_bytes} B limit ({st.st_size} B)"
+        chunks: list[bytes] = []
+        total = 0
+        while total <= max_bytes:
+            chunk = os.read(fd, min(65536, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+        if len(data) > max_bytes:
+            return None, f"file exceeds {max_bytes} B limit"
+        return data.decode(encoding), None
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"read/decode error ({exc})"
+    finally:
+        os.close(fd)
+
+
+def _resolve_domain_skill_target(
+    v_file_path: str, v_section: str | None, v_dsv: bool, v_root: str | None, v_filter: str | None,
+) -> tuple[str, bool, Path | None] | None:
+    """Resolve domain-tree, domain:<name>, and domain:<name>/<subfile> targets."""
+    cleaned = v_file_path.strip()
+    low = cleaned.lower()
+    if low != "domain-tree" and not low.startswith("domain:"):
+        return None
+
+    if v_file_path != cleaned:
+        return f"ERROR: Invalid domain target '{v_file_path}'.", False, None
+
+    j_dom_err = _assert_no_root_junctions(v_root, "domain-skills", ("index.md",))
+    if j_dom_err:
+        return j_dom_err, False, None
+
+    def _find_domain_root() -> Path | None:
+        cands: list[Path] = []
+        if v_root and v_root.strip():
+            for root in _parse_roots(v_root):
+                cands.append(root / "domain-skills")
+                if root.name.lower() == "domain-skills":
+                    cands.append(root)
+        else:
+            cur = Path.cwd().resolve()
+            for _ in range(6):
+                cands.append(cur / "domain-skills")
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+        cands.extend([
+            Path(__file__).resolve().parents[2] / "domain-skills",
+            Path.home() / ".gemini" / "config" / "plugins" / "forensic-audit-skills" / "domain-skills",
+        ])
+        seen: set[Path] = set()
+        for cand in cands:
+            res = _safe_resolve_dir(cand)
+            if res is None or res in seen:
+                continue
+            seen.add(res)
+            idx_file = res / "index.md"
+            if idx_file.is_file() and _path_chain_safe(idx_file):
+                try:
+                    if idx_file.resolve().is_relative_to(res):
+                        return res
+                except Exception:
+                    continue
+        return None
+
+    def _bundle_l0_domain(header: str, body: str, no_l0: bool, footer: str = "") -> str:
+        footer_blk = f"\n\n{footer}" if footer else ""
+        footer_b = len(footer_blk.encode("utf-8"))
+        if not no_l0:
+            l0_j = _assert_no_root_junctions(v_root, "skills", (_SKILL_TREE_L0_REL,))
+            if l0_j:
+                return l0_j
+            sroot = _find_skills_root(v_root)
+            if sroot is not None and (sroot / _SKILL_TREE_L0_REL).is_file():
+                l0_raw, l0_err = _read_screened_l0(sroot)
+                if l0_raw is None:
+                    return l0_err or "ERROR: Cannot read L0 invariants."
+                l0_comp = _compact_markdown_or_text(
+                    l0_raw, compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None,
+                )
+                prefix = f"# === L0 Kernel Invariants (mandatory ancestor) ===\n{l0_comp}\n\n{header}\n"
+            else:
+                prefix = f"{header}\n"
+        else:
+            prefix = f"{header}\n"
+        prefix_b = len(prefix.encode("utf-8"))
+        if prefix_b + footer_b >= _DIR_MAX_BYTES:
+            return f"ERROR: Domain skill header/footer exceeds {_DIR_MAX_BYTES} B budget."
+        avail = _DIR_MAX_BYTES - prefix_b - footer_b
+        if len(body.encode("utf-8")) <= avail:
+            return f"{prefix}{body}{footer_blk}"
+        marker = "\n... [truncated; pass section= or filter_query=]"
+        marker_b = len(marker.encode("utf-8"))
+        if avail <= marker_b:
+            body_fit = body.encode("utf-8")[:avail].decode("utf-8", errors="ignore")
+        else:
+            line_cap = avail - marker_b
+            kept: list[str] = []
+            used = 0
+            for ln in body.splitlines():
+                b = len(ln.encode("utf-8")) + (1 if kept else 0)
+                if used + b > line_cap:
+                    break
+                kept.append(ln)
+                used += b
+            body_fit = ("\n".join(kept) if kept else body.encode("utf-8")[:line_cap].decode("utf-8", errors="ignore")) + marker
+        return f"{prefix}{body_fit}{footer_blk}"
+
+    domain_root = _find_domain_root()
+    if domain_root is None:
+        return f"ERROR: Domain skills root not found for '{cleaned}' (expected domain-skills/index.md).", False, None
+
+    index_raw, idx_err = _read_text_bounded_nofollow(domain_root / "index.md")
+    if idx_err is not None or index_raw is None:
+        return f"ERROR: Cannot read domain-skills/index.md ({idx_err}).", False, None
+    if _domain_poison_match(index_raw):
+        return "ERROR: Blocked unsafe prompt-injection pattern in domain-skills/index.md.", False, None
+
+    if low == "domain-tree":
+        comp = _compact_markdown_or_text(
+            index_raw, compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=v_filter,
         )
+        return _trim_utf8_lines(comp, _DOMAIN_INDEX_MAX_BYTES), False, None
 
-    cat_dir = lib_root / resolved_cat
-    no_l0, err, leaf_comp = _extract_md_leaf((cat_dir / f"{resolved_skill}.md").read_text(encoding="utf-8-sig"), v_section, cleaned, v_dsv, v_filter)
-    if err is not None:
-        return err, False, None
-    pol_file = cat_dir / "_policy.md"
-    pol_block = ""
-    if pol_file.is_file():
-        pol_comp = _compact_markdown_or_text(pol_file.read_text(encoding="utf-8-sig"), compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
-        pol_block = f"# === library:{resolved_cat}/_policy ===\n{pol_comp}\n\n"
-    return _bundle_l0(f"{pol_block}# === library:{resolved_cat}/{resolved_skill} ===\n{leaf_comp}", no_l0), False, None
+    spec_raw = cleaned[7:]
+    if not spec_raw or spec_raw != spec_raw.strip() or "\\" in spec_raw or ".." in spec_raw or ":" in spec_raw:
+        return f"ERROR: Invalid domain skill target '{cleaned}'.", False, None
+
+    parts = spec_raw.split("/")
+    if not (1 <= len(parts) <= 3):
+        return f"ERROR: Invalid domain skill target '{cleaned}'.", False, None
+
+    for seg in parts:
+        if not seg or seg.startswith(".") or seg.endswith((".", " ")):
+            return f"ERROR: Invalid domain skill target '{cleaned}'.", False, None
+        seg_low = seg.lower()
+        if not _DOMAIN_SUBFILE_RE.fullmatch(seg_low):
+            return f"ERROR: Invalid domain skill target '{cleaned}'.", False, None
+        stem = seg_low.split(".", 1)[0]
+        if seg_low in _WIN_RESERVED or stem in _WIN_RESERVED:
+            return f"ERROR: Reserved domain target segment in '{cleaned}'.", False, None
+
+    name = parts[0].lower()
+    if not _DOMAIN_KEBAB_RE.fullmatch(name):
+        return f"ERROR: Invalid domain skill target '{cleaned}'.", False, None
+
+    def _find_entry_ci(parent: Path, target_name: str, *, want_dir: bool) -> Path | None:
+        if not _path_chain_safe(parent) or not parent.is_dir():
+            return None
+        try:
+            entries = sorted(parent.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return None
+        for entry in entries:
+            if entry.name.lower() != target_name:
+                continue
+            if _is_reparse_or_symlink(entry):
+                return None
+            if want_dir and entry.is_dir():
+                return entry
+            if not want_dir and entry.is_file():
+                return entry
+        return None
+
+    skill_dir_cand = _find_entry_ci(domain_root, name, want_dir=True)
+    if skill_dir_cand is None:
+        manifest = _compact_markdown_or_text(index_raw, compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+        return f"ERROR: Unknown domain skill '{cleaned}'.\n\n{manifest}", False, None
+
+    skill_dir = skill_dir_cand.resolve()
+    if not _path_chain_safe(skill_dir) or not skill_dir.is_relative_to(domain_root):
+        return f"ERROR: Unsafe domain skill path for '{cleaned}'.", False, None
+
+    skill_md = _find_entry_ci(skill_dir, "skill.md", want_dir=False)
+    if skill_md is None or not _path_chain_safe(skill_md) or not skill_md.resolve().is_relative_to(skill_dir):
+        manifest = _compact_markdown_or_text(index_raw, compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+        return f"ERROR: Unknown domain skill '{cleaned}'.\n\n{manifest}", False, None
+
+    if len(parts) == 1:
+        skill_raw, sk_err = _read_text_bounded_nofollow(skill_md)
+        if sk_err is not None or skill_raw is None:
+            return f"ERROR: Cannot read domain skill '{cleaned}' ({sk_err}).", False, None
+        if _domain_poison_match(skill_raw):
+            return f"ERROR: Blocked unsafe prompt-injection pattern in '{cleaned}'.", False, None
+        no_l0, err, leaf_comp = _extract_md_leaf(skill_raw, v_section, cleaned, v_dsv, v_filter)
+        if err is not None:
+            return err, False, None
+        resolved_lines = ["# Resolved Domain Paths"]
+        for sub_dir_name in ("references", "scripts"):
+            sub_dir = _find_entry_ci(skill_dir, sub_dir_name, want_dir=True)
+            if sub_dir is not None and _path_chain_safe(sub_dir):
+                for p in sorted(sub_dir.iterdir(), key=lambda x: x.name.lower()):
+                    if not _is_reparse_or_symlink(p) and p.is_file():
+                        rp = p.resolve()
+                        if _path_chain_safe(rp) and rp.is_relative_to(skill_dir):
+                            resolved_lines.append(f"{sub_dir_name}/{p.name}: {rp}")
+        learnings_p = _find_entry_ci(skill_dir, "learnings.md", want_dir=False)
+        if learnings_p is not None and _path_chain_safe(learnings_p):
+            rp = learnings_p.resolve()
+            if _path_chain_safe(rp) and rp.is_relative_to(skill_dir):
+                resolved_lines.append(f"learnings.md: {rp}")
+        footer = "\n".join(resolved_lines) if len(resolved_lines) > 1 else ""
+        return _bundle_l0_domain(f"# === domain:{name} ===", leaf_comp, no_l0, footer=footer), False, None
+
+    def _lookup_subfile(search_dir: Path, file_seg: str) -> Path | None:
+        if "." not in file_seg:
+            hit = _find_entry_ci(search_dir, f"{file_seg}.md", want_dir=False)
+            if hit is not None:
+                return hit
+        return _find_entry_ci(search_dir, file_seg, want_dir=False)
+
+    chosen: Path | None = None
+    if len(parts) == 3:
+        sub_dir_seg = parts[1].lower()
+        file_seg = parts[2].lower()
+        if sub_dir_seg in ("references", "scripts"):
+            sub_dir = _find_entry_ci(skill_dir, sub_dir_seg, want_dir=True)
+            if sub_dir is not None:
+                chosen = _lookup_subfile(sub_dir, file_seg)
+    else:
+        file_seg = parts[1].lower()
+        for search_dir in (
+            skill_dir,
+            _find_entry_ci(skill_dir, "references", want_dir=True),
+            _find_entry_ci(skill_dir, "scripts", want_dir=True),
+        ):
+            if search_dir is None:
+                continue
+            chosen = _lookup_subfile(search_dir, file_seg)
+            if chosen is not None:
+                break
+
+    if chosen is None:
+        manifest = _compact_markdown_or_text(index_raw, compact_tables=v_dsv, strip_html_comments=True, section_mode=False, filter_query=None)
+        return f"ERROR: Unknown domain skill subfile '{cleaned}'.\n\n{manifest}", False, None
+
+    chosen_res = chosen.resolve()
+    if not _path_chain_safe(chosen) or not _path_chain_safe(chosen_res) or not chosen_res.is_relative_to(skill_dir):
+        return f"ERROR: Unsafe domain subfile path for '{cleaned}'.", False, None
+
+    raw_sub, sub_err = _read_text_bounded_nofollow(chosen_res)
+    if sub_err is not None or raw_sub is None:
+        return f"ERROR: Cannot read domain subfile '{cleaned}' ({sub_err}).", False, None
+    if _domain_poison_match(raw_sub):
+        return f"ERROR: Blocked unsafe prompt-injection pattern in '{cleaned}'.", False, None
+
+    if chosen_res.suffix.lower() == ".md":
+        no_l0, err, leaf_comp = _extract_md_leaf(raw_sub, v_section, cleaned, v_dsv, v_filter)
+        if err is not None:
+            return err, False, None
+    else:
+        no_l0, _ = _parse_no_l0_section(v_section)
+        leaf_comp = raw_sub
+    sub_label = "/".join(p.lower() for p in parts[1:])
+    return _bundle_l0_domain(f"# === domain:{name}/{sub_label} ===", leaf_comp, no_l0), False, None
 
 
 def _compress_single_target(
@@ -2119,14 +2755,21 @@ def _compress_single_target(
     *,
     include_brief: bool = True,
 ) -> tuple[str, bool, Path | None]:
-    """Compress one validated file, directory, skill-tree, or library node; return (text, is_exact_mode, brief_target_path)."""
+    """Compress one validated file, directory, skill-tree, library, or domain-skill node; return (text, is_exact_mode, brief_target_path)."""
     skill_hit = _resolve_skill_tree_target(v_file_path, v_section, v_dsv, v_root, v_filter)
     if skill_hit is not None:
         return skill_hit
     lib_hit = _resolve_library_target(v_file_path, v_section, v_dsv, v_root, v_filter)
     if lib_hit is not None:
         return lib_hit
+    dom_hit = _resolve_domain_skill_target(v_file_path, v_section, v_dsv, v_root, v_filter)
+    if dom_hit is not None:
+        return dom_hit
     targets = _resolve_safe_targets(v_file_path, v_root)
+    if _touches_protected_target(v_file_path, v_root, targets):
+        raw_err = _check_raw_roots_safe(v_root, v_file_path)
+        if raw_err:
+            return raw_err, False, None
     if not targets:
         if _targets_docs_archive(v_file_path, v_root):
             return (
@@ -2137,17 +2780,24 @@ def _compress_single_target(
         return f"ERROR: Pad buiten workspace of bestand niet gevonden: '{v_file_path}'.", False, None
     if targets[0][1].is_dir():
         dir_targets = [(r, t) for r, t in targets if t.is_dir()]
-        out = _compress_directory(dir_targets, v_file_path, v_filter, include_brief=include_brief)
+        out = _compress_directory(
+            dir_targets,
+            v_file_path,
+            v_filter,
+            include_brief=include_brief,
+            workspace_root=v_root,
+        )
         brief_path = None if out.startswith("ERROR:") else dir_targets[0][1]
         return out, False, brief_path
-    target = next((t for _, t in targets if t.is_file()), None)
-    if target is None:
+    hit_root, target = next(((r, t) for r, t in targets if t.is_file()), (None, None))
+    if target is None or hit_root is None:
         return f"ERROR: Pad buiten workspace of bestand niet gevonden: '{v_file_path}'.", False, None
 
-    try:
-        raw_text = target.read_text(encoding="utf-8")
-    except Exception as exc:
-        return f"ERROR: Kan bestand '{v_file_path}' niet lezen: {exc}", False, None
+    vp = Path(v_file_path)
+    orig_target = vp if vp.is_absolute() else (hit_root / vp)
+    raw_text, read_err = _read_if_protected(orig_target, v_file_path, encoding="utf-8-sig", res_path=target)
+    if raw_text is None:
+        return read_err or f"ERROR: Kan bestand '{v_file_path}' niet lezen.", False, None
 
     raw_sec = (v_section or "").strip()
     if raw_sec:
@@ -2318,12 +2968,38 @@ def _fit_batch_blocks(rendered_items: list[tuple[str, str]], content_budget: int
             continue
         hdr = f"# === {item_path} ===\n"
         hdr_b = len(hdr.encode("utf-8"))
+        footer_marker = "\n\n# Resolved Domain Paths\n"
+        if item_path.strip().lower().startswith("domain:") and footer_marker in item_out:
+            main_body, tail = item_out.rsplit(footer_marker, 1)
+            footer_blk = footer_marker + tail
+            footer_b = len(footer_blk.encode("utf-8"))
+            main_cap = alloc - hdr_b - trunc_b - footer_b
+            if main_cap > 0:
+                kept_lines: list[str] = []
+                used = 0
+                for ln in main_body.splitlines():
+                    ln_b = len(ln.encode("utf-8")) + (1 if kept_lines else 0)
+                    if used + ln_b > main_cap:
+                        break
+                    kept_lines.append(ln)
+                    used += ln_b
+                if kept_lines:
+                    body_txt = "\n".join(kept_lines)
+                else:
+                    body_txt = main_body.encode("utf-8")[:main_cap].decode("utf-8", errors="ignore")
+                fitted.append(f"{hdr}{body_txt}{trunc_marker}{footer_blk}")
+            elif hdr_b + footer_b <= alloc:
+                fitted.append(f"{hdr}{footer_blk}")
+            else:
+                err_blk = f"{hdr}ERROR: Batch budget ({content_budget} B) too small for resolved paths; fetch separately."
+                fitted.append(err_blk.encode("utf-8")[:alloc].decode("utf-8", errors="ignore"))
+            continue
         if alloc <= hdr_b + trunc_b:
             raw_cut = (hdr + item_out).encode("utf-8")[:alloc].decode("utf-8", errors="ignore")
             fitted.append(raw_cut)
             continue
         body_cap = alloc - hdr_b - trunc_b
-        kept_lines: list[str] = []
+        kept_lines = []
         used = 0
         for ln in item_out.splitlines():
             ln_b = len(ln.encode("utf-8")) + (1 if kept_lines else 0)
@@ -2504,7 +3180,12 @@ def _merge_impact_windows(windows: list[tuple[int, int]]) -> list[tuple[int, int
     return merged
 
 
-def _compress_ast_impact(scan_targets: list[tuple[Path, Path]], raw_symbols: str) -> str:
+def _compress_ast_impact(
+    scan_targets: list[tuple[Path, Path]],
+    raw_symbols: str,
+    orig_paths: list[str] | None = None,
+    workspace_root: str | None = None,
+) -> str:
     """Cross-file stdlib AST impact slicer returning exact defining/caller/import windows <= 10,240 B."""
     target_symbols = list(dict.fromkeys(s.strip() for s in raw_symbols.split(",") if s.strip()))
     if not target_symbols:
@@ -2512,10 +3193,13 @@ def _compress_ast_impact(scan_targets: list[tuple[Path, Path]], raw_symbols: str
     target_set = set(target_symbols)
     short_names = {s.split(".")[-1] for s in target_symbols}
 
-    py_entries: list[tuple[str, Path]] = []
+    py_entries: list[tuple[str, Path, Path]] = []
     seen_files: set[Path] = set()
-    for root, target in scan_targets:
+    for idx_t, (root, target) in enumerate(scan_targets):
         res_root = root.resolve()
+        sp_raw = orig_paths[idx_t] if orig_paths and idx_t < len(orig_paths) else None
+        sp = Path(sp_raw) if sp_raw else None
+        orig_target = (sp if sp.is_absolute() else (root / sp)) if sp is not None else target
         if target.is_file():
             res_fp = target.resolve()
             if (
@@ -2525,9 +3209,13 @@ def _compress_ast_impact(scan_targets: list[tuple[Path, Path]], raw_symbols: str
                 and res_fp not in seen_files
             ):
                 seen_files.add(res_fp)
-                py_entries.append((res_fp.relative_to(res_root).as_posix(), res_fp))
+                py_entries.append((res_fp.relative_to(res_root).as_posix(), orig_target, res_fp))
             continue
-        for fp in sorted(target.rglob("*.py")):
+        is_dom_dir = _is_domain_or_l0_path(orig_target) or _is_domain_or_l0_path(target)
+        if is_dom_dir and not _path_chain_safe(orig_target):
+            return f"ERROR: Kan map '{sp_raw or orig_target.name}' niet lezen: unsafe symlink or reparse point in path"
+        scan_dir = orig_target if is_dom_dir else target
+        for fp in sorted(scan_dir.rglob("*.py")):
             if not fp.is_file():
                 continue
             res_fp = fp.resolve()
@@ -2538,24 +3226,32 @@ def _compress_ast_impact(scan_targets: list[tuple[Path, Path]], raw_symbols: str
             if set(res_fp.relative_to(res_root).parts) & _SKIP_IMPACT_PARTS:
                 continue
             seen_files.add(res_fp)
-            py_entries.append((res_fp.relative_to(res_root).as_posix(), res_fp))
+            py_entries.append((res_fp.relative_to(res_root).as_posix(), fp, res_fp))
 
     if not py_entries:
         return "ERROR: Geen .py-bestanden gevonden voor --impact."
 
     files_idx: dict[str, dict[str, Any]] = {}
-    for rel, fp in sorted(py_entries, key=lambda x: (x[0], str(x[1]))):
+    for rel, orig_fp, res_fp in sorted(py_entries, key=lambda x: (x[0], str(x[2]))):
+        if _is_virtual_or_protected_tree(orig_fp) or _is_virtual_or_protected_tree(res_fp):
+            raw_err = _check_raw_roots_safe(workspace_root, rel)
+            if raw_err:
+                return raw_err
+        text, read_err = _read_if_protected(orig_fp, rel, res_path=res_fp)
+        if text is None:
+            if _is_domain_or_l0_path(orig_fp) or _is_domain_or_l0_path(res_fp):
+                return read_err or f"ERROR: Kan bestand '{rel}' niet lezen."
+            continue
         try:
-            text = fp.read_text(encoding="utf-8-sig")
             tree = ast.parse(text, filename=rel)
-        except (OSError, UnicodeDecodeError, SyntaxError):
+        except SyntaxError:
             continue
         collector = _AstImpactCollector()
         collector.visit(tree)
         rel_key = rel
         if rel_key in files_idx:
-            cand = f"{fp.parent.name}/{rel}"
-            rel_key = cand if cand not in files_idx else str(fp)
+            cand = f"{orig_fp.parent.name}/{rel}"
+            rel_key = cand if cand not in files_idx else str(orig_fp)
         files_idx[rel_key] = {
             "lines": text.splitlines(),
             "raw_bytes": len(text.encode("utf-8")),
@@ -2692,9 +3388,8 @@ def compress_context(
         Field(
             validation_alias=AliasChoices("file_path", "paths", "files", "path", "file", "filepath"),
             description=(
-                "Relative/absolute path, list of 1..10 paths (file_path=[...]), 'skill-tree'/'library-tree' "
-                "(external domains: visual/UI/Remotion, security, browser-CLI, office-docs, ai-ml, infra-db-ops/Azure/Postgres/K8s/Sentry), "
-                "or 'skill:<node>'/'library:<target>' (L0+leaf) for workspace .md/.txt/.json/.py/.ts/.js/.yaml/.toml/.csv files or directories."
+                "Relative/absolute path, list of 1..10 paths (file_path=[...]), 'skill-tree'/'library-tree'/'domain-tree', "
+                "or 'skill:<node>'/'library:<target>'/'domain:<name>' (L0+leaf) for workspace .md/.txt/.json/.py/.ts/.js/.yaml/.toml/.csv files or directories."
             ),
         ),
     ],
@@ -2743,9 +3438,9 @@ def compress_context(
         ),
     ] = None,
 ) -> str:
-    """Losslessly compress workspace files/dirs (file_path="..." or file_path=[...], <=10) or resolve skill-tree / library-tree / skill:<node> / library:<target> (MCP + CLI).
+    """Losslessly compress workspace files/dirs (file_path="..." or file_path=[...], <=10) or resolve skill-tree / library-tree / domain-tree / skill:<node> / library:<target> / domain:<name> (MCP + CLI).
 
-    Supports single or batch (file_path=[...]) reads, skill-tree / library-tree / skill:<node> / library:<target> (auto-bundles L0 kernel + policy + leaf <=10 KB), directory lookup (docs/web_evidence + filter_query <=10 KB), edit-safe exact slicing (--raw-lines:A-B / LA-LB, --exact-symbol:fn, --raw-section:H),
+    Supports single or batch (file_path=[...]) reads, skill-tree / library-tree / domain-tree / skill:<node> / library:<target> / domain:<name> (auto-bundles L0 kernel + policy + leaf <=10 KB), directory lookup (docs/web_evidence + filter_query <=10 KB), edit-safe exact slicing (--raw-lines:A-B / LA-LB, --exact-symbol:fn, --raw-section:H),
     Markdown sections (--frontmatter, --headings, --all, A,B,C) & slim plan-reads, tiered table & JSON filter_query,
     JSON --summary, Python/TS/JS AST --signatures & symbols, Pipe-DSV (#schema:) and RFC 8259 compaction.
     """
@@ -2788,17 +3483,29 @@ def compress_context(
         impact_spec = impact_spec.lstrip(":= ").strip()
         paths_to_scan = v_file_path if isinstance(v_file_path, list) else [v_file_path]
         scan_targets: list[tuple[Path, Path]] = []
+        scan_orig_paths: list[str] = []
         seen_scan: set[Path] = set()
         for sp in paths_to_scan:
             if _targets_docs_archive(sp, v_root):
                 return "ERROR: Target is in docs/archive/ — blocked to prevent stale side-quest context rot."
-            for r, t in _resolve_safe_targets(sp, v_root):
+            sp_targets = _resolve_safe_targets(sp, v_root)
+            if _touches_protected_target(sp, v_root, sp_targets):
+                raw_err = _check_raw_roots_safe(v_root, sp)
+                if raw_err:
+                    return raw_err
+            for r, t in sp_targets:
                 if t not in seen_scan:
                     seen_scan.add(t)
                     scan_targets.append((r, t))
+                    scan_orig_paths.append(sp)
         if not scan_targets:
             return f"ERROR: Pad buiten workspace of bestand niet gevonden: '{v_file_path}'."
-        return _compress_ast_impact(scan_targets, impact_spec)
+        return _compress_ast_impact(
+            scan_targets,
+            impact_spec,
+            orig_paths=scan_orig_paths,
+            workspace_root=v_root,
+        )
 
     if isinstance(v_file_path, list):
         if len(v_file_path) == 1:
@@ -2809,7 +3516,7 @@ def compress_context(
             any_exact = False
             brief_target: Path | None = None
             for item_path in v_file_path:
-                is_virtual_item = item_path.strip().lower().startswith(("skill:", "library:"))
+                is_virtual_item = item_path.strip().lower().startswith(("skill:", "library:", "domain:"))
                 item_sec = v_section if is_virtual_item else (clean_batch_sec or None)
                 item_out, item_exact, item_brief = _compress_single_target(
                     item_path,
@@ -2864,13 +3571,13 @@ def compress_context(
                     brief_enabled = False
 
             l0_prefix_hdr = "# === L0 Kernel Invariants (mandatory ancestor) ==="
-            l0_split_re = re.compile(r"\n\n(# === (?:skill|library):)")
+            l0_split_re = re.compile(r"\n\n(# === (?:skill|library|domain):)")
             l0_banner = ""
             if not no_l0_batch:
                 l0_indices = [
                     idx_i
                     for idx_i, (ip, io) in enumerate(rendered_items)
-                    if ip.strip().lower().startswith(("skill:", "library:"))
+                    if ip.strip().lower().startswith(("skill:", "library:", "domain:"))
                     and not io.startswith("ERROR:")
                     and io.startswith(l0_prefix_hdr)
                     and l0_split_re.search(io)
@@ -2929,7 +3636,7 @@ def compress_context(
                     ).lstrip("\n")
                 rendered_items[idx_i] = (ip, io)
             for idx_i, (ip, io) in enumerate(rendered_items):
-                if ip.strip().lower().startswith("skill:") and not io.startswith("ERROR:"):
+                if ip.strip().lower().startswith(("skill:", "domain:")) and not io.startswith("ERROR:"):
                     dup_hdr = f"# === {ip.strip().lower()} ===\n"
                     if io.lower().startswith(dup_hdr):
                         rendered_items[idx_i] = (ip, io[len(dup_hdr) :])

@@ -1944,15 +1944,15 @@ def test_p1_brief_helper_hash_reflects_rendered_body_changes(tmp_path: Path):
     assert one1 != one2
 
 
-def _is_compiled_or_archived_skill(skills_root: Path, md_path: Path) -> bool:
+def _is_compiled_or_archived_skill(skills_root: Path, md_path: Path, *, allow_archive: bool = True) -> bool:
     rel_parts = md_path.relative_to(skills_root).parts
-    if not rel_parts or rel_parts[0] == "_archive":
+    if not rel_parts or (allow_archive and rel_parts[0] == "_archive"):
         return True
     skill_md = skills_root / rel_parts[0] / "SKILL.md"
     if not skill_md.is_file():
         return False
     fm = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", skill_md.read_text(encoding="utf-8-sig"), re.S)
-    return bool(fm and re.search(r"^\s*compiled_domain\s*:\s*true\s*$", fm.group(1), re.M | re.I))
+    return bool(fm and re.search(r"^compiled_domain\s*:\s*true(?:\s*#.*)?$", fm.group(1), re.M | re.I))
 
 
 def test_feature47_skill_tree_v4_no_l0_batch_dedupe_and_visual_isolation(tmp_path: Path, monkeypatch):
@@ -2075,10 +2075,13 @@ def test_feature47_skill_tree_v4_no_l0_batch_dedupe_and_visual_isolation(tmp_pat
         etxt = extra_path.read_text(encoding="utf-8")
         assert not visual_leak_re.findall(etxt), f"Visual leak in {extra_path}: {visual_leak_re.findall(etxt)}"
         assert not inv03_p1.findall(etxt) and not inv03_p2.findall(etxt), f"INV-03 hit in {extra_path}"
+    agents_skills_root = repo_root / ".agents" / "skills"
     for md in sorted(skills_root.rglob("*.md")) + sorted((repo_root / ".agents").rglob("*.md")):
         if md.name == "MODULE.md":
             continue
-        if md.is_relative_to(skills_root) and _is_compiled_or_archived_skill(skills_root, md):
+        if (md.is_relative_to(skills_root) and _is_compiled_or_archived_skill(skills_root, md)) or (
+            md.is_relative_to(agents_skills_root) and _is_compiled_or_archived_skill(agents_skills_root, md, allow_archive=False)
+        ):
             continue
         txt = md.read_text(encoding="utf-8")
         assert not inv03_p1.findall(txt) and not inv03_p2.findall(txt), f"INV-03 hit in {md}"

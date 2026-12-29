@@ -298,7 +298,7 @@ def main() -> None:
         if abh._targets_archive(norm_payload):
             hs.emit_pre_deny(harness, abh._REASON)
         if isinstance(norm_payload, dict):
-            if guard_err := ptg._check_payload(norm_payload):
+            if guard_err := ptg._check_payload(norm_payload, harness=harness):
                 hs.emit_pre_deny(harness, guard_err)
             if gate_err := vgh.check_pre_tool_use(norm_payload, harness, agy_runtime):
                 hs.emit_pre_deny(harness, gate_err)

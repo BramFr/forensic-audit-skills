@@ -3144,3 +3144,77 @@ def test_judge_flaw4_browser_route_blocks_ssrf_redirect_before_request(monkeypat
         _fetch_html_via_browser("https://public.example/start")
     assert continued == ["https://public.example/start"]
     assert aborted == [("http://169.254.169.254/latest/meta-data/", "blockedbyclient")]
+
+
+def test_filter_relevant_search_results_drops_decoy_serps(monkeypatch):
+    """0-overlap decoy SERPs (e.g. telegraaf/rule34/zhihu) and 1-token collisions on long queries are dropped."""
+    q = "LLM agent loop budget max iterations"
+    raw = [
+        {"title": "Telegraaf Ajax", "href": "https://www.telegraaf.nl/sport", "body": "Voetbal nieuws."},
+        {"title": "r/rule34", "href": "https://www.reddit.com/r/rule34/", "body": "Unrelated."},
+        {"title": "LL.M. Program", "href": "https://hls.harvard.edu/graduate-program/ll-m-program/", "body": "Master of Laws."},
+        {"title": "Iteration Budgets", "href": "https://docs.litellm.ai/docs/a2a_iteration_budgets", "body": "Control LLM agent loop max iterations and budget."},
+    ]
+    kept = server._filter_relevant_search_results(q, raw)
+    assert [r["href"] for r in kept] == ["https://docs.litellm.ai/docs/a2a_iteration_budgets"]
+
+    # Decoy-only primary tier is skipped so fallback tier wins
+    monkeypatch.setattr(
+        "server._search_ddgs_fallback",
+        lambda _q, max_results=10: [{"title": "Telegraaf", "href": "https://www.telegraaf.nl/", "body": "Voetbal."}],
+    )
+    monkeypatch.setattr(
+        "server._search_bing_fallback",
+        lambda _q, max_results=10: [
+            {"title": "Agent loop budgets", "href": "https://docs.litellm.ai/docs/a2a_iteration_budgets", "body": "Max iterations budget for LLM agent loops."}
+        ],
+    )
+    monkeypatch.setattr("server._http_post", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("ddg-html should not run")))
+    out = search_website("LLM agent loop budget max iterations decoy test")
+    assert "telegraaf.nl" not in out
+    assert "https://docs.litellm.ai/docs/a2a_iteration_budgets" in out
+
+    # 1-hit generic homepage floods return [] and word-boundary stops restore->restaurant / preserves is_junction
+    flood = [
+        {"title": "Welcome to Python.org", "href": "https://www.python.org/", "body": "Restaurant guide."},
+        {"title": "Python Tutorial", "href": "https://www.w3schools.com/python/", "body": "Threat model."},
+    ]
+    assert server._filter_relevant_search_results("Python monkeypatch thread lock restore finally", flood) == []
+    assert "is_junction" in server._query_terms("Python pathlib is_junction Windows")
+    assert server._item_term_hits({"title": "Fine restaurant", "href": "https://x.io", "body": "threat"}, ["restore", "thread"]) == 0
+
+    # Concurrent _search_ddgs_fallback calls keep primp.Client restored to original class under _PRIMP_SWAP_LOCK
+    import threading
+    import time as _t
+
+    class _OrigClient:
+        pass
+
+    class _FakePrimp:
+        Client = _OrigClient
+
+    class _FakeDDGS:
+        def text(self, q, **kw):
+            _t.sleep(0.02)
+            raise RuntimeError("boom")
+
+    monkeypatch.setattr(server, "_SCRAPER_DEPS_LOADED", True, raising=False)
+    monkeypatch.setattr(server, "primp", _FakePrimp, raising=False)
+    monkeypatch.setattr(server, "DDGS", _FakeDDGS, raising=False)
+    monkeypatch.setattr(server, "_ORIG_PRIMP_CLIENT", None)
+    threads = [
+        threading.Thread(target=lambda: (_ for _ in ()).throw(RuntimeError("x")) if False else _call_safe(server._search_ddgs_fallback, "a b c d"))
+        for _ in range(4)
+    ]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert _FakePrimp.Client is _OrigClient
+
+
+def _call_safe(fn, *a, **kw):
+    try:
+        return fn(*a, **kw)
+    except Exception:
+        return []

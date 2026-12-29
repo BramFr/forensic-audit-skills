@@ -73,6 +73,7 @@ Both servers also run directly as zero-overhead **Dual-Channel stdlib CLIs** (no
 ```bash
 python mcp/web-search/server.py "OWASP ASVS session management" -o 1
 python mcp/context-compressor/server.py skill-tree
+python mcp/context-compressor/server.py domain-tree
 ```
 
 ---
@@ -91,6 +92,10 @@ Each skill provides a compact `SKILL.md` router that loads detailed phase rules 
 | [`docs-first-planner`](skills/docs-first-planner/SKILL.md) | Risk-tiered (`Tier 0–3`) planning workflow (`Intake -> 0.5 Skill Check -> Research -> Audit -> Grill -> Plan -> Persist`) with [`docs_tool.py`](skills/docs-first-planner/scripts/docs_tool.py) & [`security_gate.py`](skills/docs-first-planner/scripts/security_gate.py) | Vibe coding, duplicate/conflicting plans, lost rationale |
 | [`meta-skill-compiler`](skills/meta-skill-compiler/SKILL.md) | Rule-of-3 domain-skill compiler (`SKILL.md` + `rubric.md` + `verify.py` + `learnings.md`), `security_gate.py`, cross-client sync, and `audit-skills` sweep (auto-activated at Phase 0.5 of `docs-first-planner`) | Repeated low-quality workflows, unvalidated skills, stale skill sprawl |
 | [`first-principles-architect`](skills/first-principles-architect/SKILL.md) | Domain-neutral 7-dimension (`D1–D7`) intake, systems analysis, and verified build loop without `./docs` tracking | Guessed parameters, hidden side effects, placebo options, leftover scaffolding |
+
+### Compiled Domain Skills
+
+- [`realtime-graphics-architect`](domain-skills/realtime-graphics-architect/SKILL.md) — Hidden domain skill in `domain-skills/realtime-graphics-architect/` (not visible in Antigravity `<skills>` auto-discovery; routed strictly via `docs-first-planner` -> `compress_context("domain:realtime-graphics-architect")`). 98-layer real-time graphics, shaders, PBR/NPR look-dev, VFX, game feel & GPU/CPU frametime architect (`verify.py` + `rubric.md`).
 
 ### 2. Three Isolated Subagents (`.agents/agents/`)
 
@@ -126,7 +131,7 @@ A curated catalog of **14 domain skill references across 6 categories** plus [`u
 | Server | Key Capabilities |
 |---|---|
 | [`mcp/web-search`](mcp/web-search/README.md) (`search_website`) | Keyless DuckDuckGo + `ddgs` search; 3-tier fetch (`curl_cffi` TLS impersonation, CMP consent unwrap, SPA-only Playwright fallback); isolated subprocess PDF-to-Markdown (`pymupdf`); fail-closed on `403`, CAPTCHA, and paywall stubs; 1-step `404`/`410` recovery; SQLite WAL + RFC 9111 `ETag` cache; outline-first (`<= 1,200 B` outlines, `<= 3,000 B` sections) and `<= 9,500 B` batch slack budgets |
-| [`mcp/context-compressor`](mcp/context-compressor/README.md) (`compress_context`) | 100% lossless multi-path compression (`<= 10` paths/call, `<= 10,240 B` budget); Python/TS/JS AST `--signatures` and cross-file `--impact`; edit-safe `--raw-lines`, `--exact-symbol`, and `--raw-section`; Positional Pipe-DSV (`#schema:`) and RFC 8259 JSON minification; `skill-tree` and `library-tree` routing |
+| [`mcp/context-compressor`](mcp/context-compressor/README.md) (`compress_context`) | 100% lossless multi-path compression (`<= 10` paths/call, `<= 10,240 B` budget); Python/TS/JS AST `--signatures` and cross-file `--impact`; edit-safe `--raw-lines`, `--exact-symbol`, and `--raw-section`; Positional Pipe-DSV (`#schema:`) and RFC 8259 JSON minification; `skill-tree`, `library-tree`, and `domain-tree` (`domain:<name>`) routing |
 
 ---
 
@@ -179,6 +184,9 @@ Design a new notification pipeline — ask only the questions that change the ou
 forensic-audit-skills/
 ├── .agents/agents/             # Isolated subagents (forensic-executor, forensic-docs, blind-mcp-judge)
 ├── .cursor/rules/              # Scoped Cursor project rule (.mdc)
+├── domain-skills/              # Hidden domain skills (routed via docs-first-planner & domain:<name>)
+│   ├── index.md                # Domain skills manifest (domain-tree)
+│   └── realtime-graphics-architect/ # 98-layer real-time graphics & performance domain skill
 ├── hooks/                      # 3-harness lifecycle hooks (Antigravity, Copilot CLI, Claude Code)
 ├── library/                    # Zero-NPX clean-room skill catalog (14 skills + registry.yaml)
 ├── mcp/
@@ -192,7 +200,8 @@ forensic-audit-skills/
 │   ├── forensic-audit/
 │   ├── forensic-security-audit/
 │   ├── forensic-site-audit/
-│   └── meta-skill-compiler/    # Standalone router -> skill:planner/skill-compiler
+│   ├── meta-skill-compiler/    # Standalone router -> skill:planner/skill-compiler
+│   └── (core skills only; compiled domain skills live under domain-skills/)
 ├── tests/                      # Library & verification-gate test suites
 ├── CURSOR.md                   # Cursor usage notes
 ├── EXAMPLES.md                 # Before/after examples & project context templates

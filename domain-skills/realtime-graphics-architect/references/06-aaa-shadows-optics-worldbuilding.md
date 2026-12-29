@@ -1,0 +1,37 @@
+# Domain I: AAA Shadows, Optics, Characters & Worldbuilding (Layers 149-176)
+
+## Domain I: AAA Shadows, Optics, Characters & Worldbuilding (Layers 149-176)
+
+### Shadows, GI & Lighting Optics (149–161)
+149. **Cascaded Shadow Maps (CSM), Cascade Blending, Texel Snapping & Slope-Scale Bias:** Split frustum with `3–4` logarithmic-linear (`lambda 0.7–0.85`) `2048px` cascades, snap ortho bounds to texel increments to eliminate shimmer, blend `10–20%` cascade borders, and apply slope-scale plus `0.5–1.5x` texel normal-offset bias (`~0.6–1.4 ms`, `32–64 MB` VRAM).
+150. **Contact Shadows & Screen-Space Micro-Shadows:** Trace `4–8` screen-space depth steps over `0.05–0.3 m` along light direction to ground creases, eyelashes, grass roots, and bolts missed by coarse CSM texels (`0.15–0.35 ms`, `0–4 MB` VRAM).
+151. **Capsule Shadows, Distance Field Shadows (DFS) & Distance Field AO (DFAO):** Approximate skeletal limb grounding via `8–16` bounding capsules and trace distant/ambient occlusion against `16–64 m` signed distance fields (`0.3–0.8 ms`, `16–48 MB` SDF volume VRAM).
+152. **Cloud Shadows:** Project animated volumetric cloud transmittance onto a `512–1024 px` world-aligned R8 shadow map synced with wind advection (`0.1–0.25 ms`, `1–2 MB` VRAM).
+153. **Light Functions, Gobos & Cookie Masks:** Modulate analytical spotlights/directionals with `512–1024 px` atlas cookie masks (foliage canopy, window blinds, water caustics) at `< 0.1 ms` ALU cost (`4–16 MB` BC4 atlas VRAM).
+154. **Light Portals & Light-Leaking Prevention:** Guide importance sampling through window/door portals (`2–6` per room), enforce `0.15–0.30 m` thin-wall clearance, and offset irradiance probe lookups along surface normals (`0.1–0.3 ms`, `< 2 MB` VRAM).
+155. **Spherical Harmonics (SH), Surfel GI & Screen-Space GI (SSGI):** Encode static/probe diffuse irradiance in `L2` `9`-coefficient SH (`27` floats/probe, `< 8 MB`), cache world surfels for multi-bounce, and run quarter/half-res `SSGI` (`4–8` rays/px, `0.6–1.4 ms`, `12–24 MB` VRAM).
+156. **Motivated, Practical & Three-Point Lighting + Bounce Cards:** Anchor illumination in diegetic emitters (lamps, screens, vents), maintain `3:1–8:1` key/fill/rim luminance ratios, and place off-camera portrait bounce cards (`< 0.2 ms`, `0 MB` extra VRAM).
+157. **Specular Anti-Aliasing (Toksvig / Geometric Normal-Variance Roughness Clamping):** Widen GGX roughness from normal-map mip variance and screen-space `dFdx`/`dFdy` geometric curvature (`kappa >= 0.15–0.3`) to suppress sub-pixel specular fireflies (`0.05 ms`, `0 MB` VRAM).
+158. **Hi-Z & Stochastic Screen-Space Reflections (SSR):** March `16–32` steps through the hierarchical depth pyramid with importance-sampled GGX rays, temporal reuse, and smooth `.exr`/`.hdr` IBL edge fallback (`0.4–1.1 ms`, `8–20 MB` VRAM).
+159. **Ray-Tracing Acceleration Structures (TLAS/BLAS Refit vs. Rebuild) & Inline Ray Queries:** Refit dynamic skinned BLAS and rebuild only topology changes, keeping TLAS rebuild `< 0.5 ms` and inline ray-query budgets `<= 1.5 ms` (`32–128 MB` BVH VRAM, Tier 3/4).
+160. **Ray-Traced Translucency & Ray-Traced Caustics:** Trace Snell refraction (`IOR 1.33–1.52`, optional RGB dispersion) and photon/path-guided caustics on hero glass/water (`1.0–2.5 ms` or offline Cycles/MRQ, `16–48 MB` VRAM, Tier 3/4).
+161. **Spatiotemporal Variance-Guided Filtering (SVGF) Temporal Denoiser:** Reproject history via motion vectors, reject disocclusions (`depth/normal` thresholds), accumulate luminance-variance moments, and run `3–5` à-trous wavelet passes (`0.5–1.2 ms`, `16–32 MB` VRAM).
+
+### Optics, Tone, Anti-Aliasing & Distortion (162–168)
+162. **Local Exposure & Multi-Scale Tone Mapping:** Apply bilateral/luminance-pyramid local gain (`±1.5–2.5 EV` shadow/highlight compression) before AgX/ACES to keep interior details legible beside sunlit windows (`0.25–0.45 ms`, `4–8 MB` VRAM).
+163. **Contrast-Adaptive Sharpening (CAS / RCAS) & White Balance Calibration:** Apply CIE `D65`/`D50` chromatic adaptation pre-tonemap and run single-pass `RCAS` (`sharpness 0.2–0.5`) post-upscale without ringing (`0.1–0.2 ms`, `0 MB` extra VRAM).
+164. **Dynamic Resolution Scaling (DRS) with Frametime PID Controller:** Scale primary render target `65%–100%` before TAA/FSR/DLSS via a damped PID controller holding `16.6 ms` or `8.3 ms` with hysteresis (`0.05 ms`, `0–8 MB` mip-pool headroom).
+165. **Post-Process Anti-Aliasing (FXAA & SMAA Non-Temporal Fallback):** Provide edge-luma `FXAA 3.11` (`0.2 ms`) or `SMAA 1x` morphological edge blend (`0.4 ms`, `6 MB` VRAM) for non-temporal WebGL2/static/VR fallback.
+166. **Physical Lens Flare & Anamorphic Streak Restraint:** Gate flare/streak convolutions strictly `> 4 EV` above mid-gray (`luminance > 2.8–4.0`) with aperture diffraction tints (`0.15–0.35 ms`, `4–8 MB` VRAM).
+167. **Night Sky, Star Field & Physically Calibrated Moonlight:** Calibrate moonlight illuminance to `0.05–0.25 lux` (lunar disc luminance `~2,500–4,000 cd/m²`) with mesopic Purkinje blue-shift, green/red airglow (`557.7 nm`), and analytical anti-aliased star glints (`0.1–0.25 ms`, `2–8 MB` VRAM).
+168. **Screen-Space Water Refraction & Thermal Heat Shimmer Distortion:** Offset scene-color UVs along depth-clamped normal/turbulence gradients (`<= 0.02–0.04` UV) above hot vents or underwater interfaces (`0.15–0.3 ms`, `4–8 MB` half-res copy VRAM).
+
+### Characters, Animation, Audio & Worldbuilding (169–176)
+169. **Realistic Eye Shading:** Ray-refract cornea (`IOR 1.376`) over concave iris with parallax caustics, `0.02–0.06` roughness wet sclera, and a tear-line meniscus (`0.1–0.2 ms`, `4–12 MB` `1K–2K` eye textures).
+170. **Pre-Integrated & Burley Diffusion Skin Shading:** Model `R > G > B` (`1–4 mm`) subsurface scatter via Burley diffusion or LUT, dual-lobe specular (`IOR 1.40`, `roughness 0.25 / 0.55`), and `2K–4K` pore micro-normals (`0.3–0.7 ms`, `16–48 MB` VRAM).
+171. **Animation Retargeting, Blend Spaces & Procedural Control Rigs:** Map IK/FK bone chains across proportions, blend 2D locomotion spaces (`velocity/angle`), and solve look-at/aim constraints (`0.2–0.6 ms` CPU, `8–32 MB` clip RAM).
+172. **Squash & Stretch + Responsive Animation Canceling:** Preserve volume (`det = 1`) on impacts (`±8–15%`) and allow early recovery cancels (`frame 3–6`) for crisp input feel (`< 0.1 ms` CPU, `0 MB` VRAM).
+173. **Footstep Surface Material Detection, Doppler Shift & Ambisonics Audio Beds:** Query physical material IDs on footplant, compute relative-velocity Doppler pitch shift, and rotate `1st/2nd`-order Ambisonics beds (`0.15–0.4 ms` CPU, `16–48 MB` audio RAM).
+174. **World Partition, Open-World Streaming, HLOD & Data Layers:** Stream `64–256 m` grid cells asynchronously with merged `HLOD` proxies beyond `300–500 m` and toggle quest/lighting Data Layers (`<= 0.8 ms` main-thread budget, `<= 1.5 GB` streaming pool on Tier 3/4; scale `<= 512 MB` on Tier 2).
+175. **Spline Road/River Tools, Kitbashing, Set Dressing, Leading Lines, Color Scripting & Environmental Storytelling:** Conform terrain splines, reuse modular trim kits, guide sightlines with `30%` focal value/color beats, and place wear/signage narratives (`0 ms` runtime beyond instanced LODs, `32–128 MB` trim/decal VRAM).
+176. **Vehicle Suspension/Tire Physics & Soft-Body Deformation Physics:** Solve Pacejka longitudinal/lateral slip curves (`120–240 Hz` substeps) and `XPBD`/`FEM` soft-body strain (`0.4–1.2 ms` CPU/GPU physics, `4–16 MB` state buffers).

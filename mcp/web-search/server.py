@@ -7,6 +7,7 @@ import os
 import re
 import sqlite3
 import sys
+import threading
 import time
 from collections.abc import Mapping
 from pathlib import Path
@@ -33,6 +34,8 @@ _MAX_CACHE_ENTRIES = 128
 _SESSION_SENT_BLOCKS: dict[str, set[str]] = {}
 _SKIP_MEM_CACHE: set[tuple[str, int]] = set()
 _SQLITE_CONNS: dict[str, sqlite3.Connection] = {}
+_PRIMP_SWAP_LOCK = threading.Lock()
+_ORIG_PRIMP_CLIENT: Any = None
 
 
 def _get_sqlite_conn() -> sqlite3.Connection | None:
@@ -1041,42 +1044,169 @@ def _search_bing_fallback(
     return _parse_bing_html(resp.text, max_results=max_results)
 
 
+_SEARCH_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "how", "what", "when", "where", "who",
+    "why", "are", "was", "were", "will", "can", "could", "should", "not", "but", "into", "onto",
+    "about", "your", "our", "use", "using", "via", "over", "under", "more", "less", "best", "new",
+})
+
+
+_TECH_2CHAR_TOKENS = frozenset({
+    "go", "js", "ts", "ai", "os", "io", "db", "ui", "ux", "3d", "2d", "gi", "rt", "aa", "vr", "ar", "ml",
+})
+
+
+def _query_terms(query: str) -> list[str]:
+    terms: list[str] = []
+    seen: set[str] = set()
+    for raw in re.findall(r"[a-z0-9_]+", query.lower()):
+        if "_" in raw and len(raw) >= 3 and raw not in seen:
+            seen.add(raw)
+            terms.append(raw)
+        for tok in raw.split("_"):
+            if (len(tok) >= 3 or tok in _TECH_2CHAR_TOKENS) and tok not in _SEARCH_STOPWORDS and tok not in seen:
+                seen.add(tok)
+                terms.append(tok)
+    return terms
+
+
+_DECOY_HOST_RE = re.compile(
+    r"(?:^|\.)(?:telegraaf\.nl|ad\.nl|zhihu\.com|hls\.harvard\.edu|tilburguniversity\.edu)$",
+    re.IGNORECASE,
+)
+
+
+def _item_term_hits(item: dict[str, Any], terms: list[str]) -> int:
+    hay = f"{item.get('title', '')} {item.get('href', '')} {item.get('body', '')}".lower()
+    hits = 0
+    for t in terms:
+        if "_" in t or len(t) <= 3:
+            pat = rf"(?<![a-z0-9_]){re.escape(t)}(?![a-z0-9_])"
+        else:
+            pat = rf"(?<![a-z0-9]){re.escape(t)}(?:s|es|ed|ing)?(?![a-z0-9])"
+        if re.search(pat, hay):
+            hits += 1
+    return hits
+
+
+def _is_decoy_result(item: dict[str, Any], hits: int) -> bool:
+    href = str(item.get("href") or "").lower()
+    host = (urlparse(href).hostname or "").lower()
+    if "/r/rule34" in href and hits <= 1:
+        return True
+    return bool(_DECOY_HOST_RE.search(host) and hits <= 1)
+
+
+def _filter_decoy_search_results(query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Lightweight tier guard: drop known decoy SERPs and all-0-overlap >=5-term anti-bot pages."""
+    terms = _query_terms(query)
+    if len(terms) < 3 or not results:
+        return results
+    kept: list[dict[str, Any]] = []
+    any_hit = False
+    for item in results:
+        hits = _item_term_hits(item, terms)
+        if _is_decoy_result(item, hits):
+            continue
+        if hits >= 1:
+            any_hit = True
+        kept.append(item)
+    if not kept:
+        return []
+    if len(terms) >= 5 and not any_hit:
+        return []
+    return kept
+
+
+def _filter_relevant_search_results(query: str, results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop decoy/1-hit homepage SERPs: require >=2 distinct word-boundary hits on >=4-term queries."""
+    terms = _query_terms(query)
+    if len(terms) < 3 or not results:
+        return results
+    min_hits = 2 if len(terms) >= 4 else 1
+    scored: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, item in enumerate(results):
+        hits = _item_term_hits(item, terms)
+        if _is_decoy_result(item, hits):
+            continue
+        if hits >= min_hits:
+            scored.append((hits, -idx, item))
+    if not scored:
+        return []
+    scored.sort(key=lambda s: (s[0], s[1]), reverse=True)
+    return [s[2] for s in scored]
+
+
 def _search_ddgs_fallback(
     query: str, max_results: int = 10
 ) -> list[dict[str, Any]]:
-    """Tier 2 metasearch fallback via ddgs routed through curl_cffi OS DNS."""
+    """Tier 1 metasearch via native ddgs (region=us-en, bing/yahoo/ddg) with locked CurlPrimpClient fallback."""
+    global _ORIG_PRIMP_CLIENT
     if "_SCRAPER_DEPS_LOADED" not in globals():
         evidence_cache.load_scraper_deps(globals())
-    primp.Client = _CurlPrimpClient
-    try:
-        with evidence_cache.stdout_guard():
-            raw_results = DDGS().text(
-                query, max_results=max_results * 2, backend="auto"
-            )
-    except DDGSException as exc:
-        if str(exc).strip() == "No results found.":
-            return []
-        raise
 
-    cleaned: list[dict[str, Any]] = []
-    for item in raw_results or []:
-        href = _clean_tracking_url((item.get("href") or "").strip())
-        if _is_ad_url(href):
-            continue
-        cleaned.append(
-            {
-                "title": _clean_ddgs_snippet(
-                    (item.get("title") or "Untitled").strip(), max_bytes=160
-                ),
-                "href": href,
-                "body": _clean_ddgs_snippet(
-                    (item.get("body") or "").strip(), max_bytes=380
-                ),
-            }
-        )
-        if len(cleaned) >= max_results:
-            break
-    return cleaned
+    def _run_ddgs(q: str, use_curl: bool) -> list[dict[str, Any]]:
+        global _ORIG_PRIMP_CLIENT
+        with _PRIMP_SWAP_LOCK:
+            cur_client = getattr(primp, "Client", None)
+            if _ORIG_PRIMP_CLIENT is None and cur_client is not None and cur_client is not _CurlPrimpClient:
+                _ORIG_PRIMP_CLIENT = cur_client
+            if _ORIG_PRIMP_CLIENT is not None:
+                primp.Client = _CurlPrimpClient if use_curl else _ORIG_PRIMP_CLIENT
+            try:
+                with evidence_cache.stdout_guard():
+                    raw = DDGS().text(
+                        q, region="us-en", max_results=max_results * 2, backend="bing,yahoo,duckduckgo"
+                    )
+            except DDGSException as exc:
+                if str(exc).strip() == "No results found.":
+                    return []
+                raise
+            finally:
+                if _ORIG_PRIMP_CLIENT is not None:
+                    primp.Client = _ORIG_PRIMP_CLIENT
+        items: list[dict[str, Any]] = []
+        for item in raw or []:
+            href = _clean_tracking_url((item.get("href") or "").strip())
+            if _is_ad_url(href):
+                continue
+            items.append(
+                {
+                    "title": _clean_ddgs_snippet(
+                        (item.get("title") or "Untitled").strip(), max_bytes=160
+                    ),
+                    "href": href,
+                    "body": _clean_ddgs_snippet(
+                        (item.get("body") or "").strip(), max_bytes=380
+                    ),
+                }
+            )
+            if len(items) >= max_results * 2:
+                break
+        return items
+
+    queries = [query]
+    terms = _query_terms(query)
+    if len(terms) > 6:
+        queries.append(" ".join(terms[:6]))
+
+    last_exc: Exception | None = None
+    any_clean = False
+    for q in queries:
+        for use_curl in (False, True):
+            try:
+                raw_items = _run_ddgs(q, use_curl=use_curl)
+                any_clean = True
+                last_exc = None
+                cand = _filter_relevant_search_results(q, raw_items)
+            except Exception as exc:
+                last_exc = exc
+                continue
+            if cand:
+                return cand[:max_results]
+    if not any_clean and last_exc is not None:
+        raise last_exc
+    return []
 
 
 def _extract_json_ld_items(
@@ -2581,11 +2711,12 @@ def _search_duckduckgo(query: str, max_results: int = 10) -> str:
         if results:
             break
         try:
-            results = [
+            raw_items = [
                 item
                 for item in tier_fn(query, max_results=10)
                 if not _is_ad_url(item.get("href", ""))
-            ][:10]
+            ]
+            results = _filter_decoy_search_results(query, raw_items)[:10]
         except Exception as exc:
             tier_errors.append(f"{tier_name}: {exc}")
 
@@ -2614,11 +2745,14 @@ def _search_duckduckgo(query: str, max_results: int = 10) -> str:
         )
         lines.append(f"{idx}|{title}|{href}|{body}")
     output = "\n".join(lines).strip()
+    q_terms = _query_terms(query)
+    max_overlap = max((_item_term_hits(it, q_terms) for it in results), default=0) if q_terms else 0
+    should_persist = not (len(q_terms) >= 4 and max_overlap < 2)
     with evidence_cache.CACHE_LOCK:
         if len(_SEARCH_CACHE) >= _MAX_CACHE_ENTRIES:
             _SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))
         _SEARCH_CACHE[norm_query] = output
-    if conn is not None and norm_query:
+    if should_persist and conn is not None and norm_query:
         with evidence_cache.DB_LOCK, contextlib.suppress(Exception):
             conn.execute(
                 "INSERT OR REPLACE INTO search_cache (norm_query, output, fetched_at, expires_at) "

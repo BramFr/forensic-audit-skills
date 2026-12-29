@@ -79,7 +79,7 @@ def split_lines_strict(text: str) -> list[str]:
 
 def _fold_unicode(text: str) -> str:
     folded = unicodedata.normalize("NFKD", unicodedata.normalize("NFKC", text))
-    return "".join(ch for ch in folded if unicodedata.category(ch) not in ("Cf", "Cs", "Mn"))
+    return "".join(ch for ch in folded if unicodedata.category(ch) not in ("Cf", "Cs", "Mn", "Me", "Mc"))
 
 
 _FAIL_CLOSED_SENTINEL = re.compile(r"non-converged-escape-nesting")
@@ -155,7 +155,7 @@ def is_reparse_or_symlink(path: Path) -> bool:
             return True
         if getattr(st, "st_file_attributes", 0) & FILE_ATTR_REPARSE_POINT:
             return True
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
     except OSError:
         return True
@@ -163,17 +163,19 @@ def is_reparse_or_symlink(path: Path) -> bool:
 
 
 def path_chain_safe(path: Path) -> bool:
-    """Return True iff path and every existing ancestor component contain no symlink/NTFS junction."""
-    cur = path
-    seen: set[str] = set()
-    while True:
-        key = os.path.normcase(os.path.abspath(str(cur)))
-        if key in seen:
-            break
-        seen.add(key)
-        if is_reparse_or_symlink(cur):
+    """Return True iff every uncollapsed prefix from root to path contains no symlink/NTFS junction."""
+    try:
+        full = path if path.is_absolute() else (Path.cwd() / path)
+    except OSError:
+        return False
+    parts = full.parts
+    if not parts:
+        return False
+    acc = Path(parts[0])
+    if is_reparse_or_symlink(acc):
+        return False
+    for part in parts[1:]:
+        acc = acc / part
+        if part not in (".", "..") and is_reparse_or_symlink(acc):
             return False
-        if cur == cur.parent:
-            break
-        cur = cur.parent
     return True

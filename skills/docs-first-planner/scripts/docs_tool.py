@@ -906,14 +906,25 @@ def collect_problems(docs, extra_evidence_roots=None):
         if _poison_match(mtxt):
             problems.append(f"{mrel.as_posix()}: MODULE.md contains imperative memory-poisoning payload")
     for sf in _scan_skill_files(proj_root):
-        if sf.name == "MODULE.md" or not _is_compiled_domain_skill_file(proj_root, sf):
+        if sf.name == "MODULE.md":
+            continue
+        rel_sf = sf.relative_to(proj_root)
+        is_domain_any = rel_sf.parts[:1] == ("domain-skills",)
+        is_compiled = _is_compiled_domain_skill_file(proj_root, sf)
+        if not (is_compiled or is_domain_any):
             continue
         try:
             sf_text = sf.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             continue
         if _poison_match(sf_text):
-            problems.append(f"{sf.relative_to(proj_root).as_posix()}: compiled domain skill contains imperative memory-poisoning payload")
+            if rel_sf.as_posix() == "domain-skills/index.md":
+                label = "domain-skills manifest"
+            elif is_compiled:
+                label = "compiled domain skill"
+            else:
+                label = "domain-skills file"
+            problems.append(f"{rel_sf.as_posix()}: {label} contains imperative memory-poisoning payload")
     problems.extend(_collect_deprecated_doc_problems(docs, proj_root))
     return problems
 
@@ -1204,6 +1215,7 @@ def _scan_skill_files(proj_root: Path) -> list[Path]:
     root = proj_root.resolve()
     cands = [
         *((proj_root / "skills").rglob("*.md") if (proj_root / "skills").is_dir() else []),
+        *((proj_root / "domain-skills").rglob("*.md") if (proj_root / "domain-skills").is_dir() else []),
         *((proj_root / ".agents").rglob("*.md") if (proj_root / ".agents").is_dir() else []),
         *(p for p in (proj_root / "CLAUDE.md", proj_root / "GEMINI.md") if p.is_file()),
         *((proj_root / ".cursor" / "rules").glob("*.mdc") if (proj_root / ".cursor" / "rules").is_dir() else []),
@@ -1222,6 +1234,8 @@ def _is_compiled_domain_skill_file(proj_root: Path, sf: Path) -> bool:
     rel_parts = sf.relative_to(proj_root).parts
     if len(rel_parts) >= 3 and rel_parts[0] == "skills":
         skill_md = proj_root / "skills" / rel_parts[1] / "SKILL.md"
+    elif len(rel_parts) >= 3 and rel_parts[0] == "domain-skills":
+        skill_md = proj_root / "domain-skills" / rel_parts[1] / "SKILL.md"
     elif len(rel_parts) >= 4 and rel_parts[0] == ".agents" and rel_parts[1] == "skills":
         skill_md = proj_root / ".agents" / "skills" / rel_parts[2] / "SKILL.md"
     else:
@@ -1232,7 +1246,7 @@ def _is_compiled_domain_skill_file(proj_root: Path, sf: Path) -> bool:
         fm = re.match(r"\A---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", skill_md.read_text(encoding="utf-8-sig", errors="replace"), re.S)
     except OSError:
         return False
-    return bool(fm and re.search(r"^\s*compiled_domain\s*:\s*true\s*$", fm.group(1), re.M | re.I))
+    return bool(fm and re.search(r"^compiled_domain\s*:\s*true(?:\s*#.*)?$", fm.group(1), re.M | re.I))
 
 
 def _collect_inv03_warnings(docs):
@@ -1251,7 +1265,8 @@ def _collect_inv03_warnings(docs):
             warnings.append(f"[WARN] docs/index.md: INV-03 domain-bias term(s) above Search keywords: {pre_hits}")
     proj_root = docs.resolve().parent
     for sf in _scan_skill_files(proj_root):
-        if sf.name == "MODULE.md" or _is_compiled_domain_skill_file(proj_root, sf):
+        rel_pos = sf.relative_to(proj_root).as_posix()
+        if sf.name == "MODULE.md" or rel_pos == "domain-skills/index.md" or _is_compiled_domain_skill_file(proj_root, sf):
             continue
         try:
             sf_text = sf.read_text(encoding="utf-8-sig", errors="replace")
