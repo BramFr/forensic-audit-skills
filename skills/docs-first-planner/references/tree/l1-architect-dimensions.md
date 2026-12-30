@@ -6,7 +6,7 @@ Shared with `skills/first-principles-architect/SKILL.md`. Phases 0-1 live in `sk
 
 Research **D1-D7** (`>= 1` query/dim on T3; gaps on T2) across induced roles and 3 lenses:
 - 🛡️ **Safety / Law:** Physical, biological, cognitive, legal, financial, or irreversible harm?
-- ⭐ **Best-in-Class & Slop-vs-Mastery:** Top-1% benchmarks (`>10k stars`, Step 2B) -> `#schema:aspect|slop_antipattern|top_1pct_mechanism|measurable_parameter|target_medium_oracle`.
+- ⭐ **Best-in-Class & Slop-vs-Mastery:** Top-1% benchmarks (`>10k stars`, Step 2B) -> `#schema:aspect|slop_antipattern|top_1pct_mechanism|measurable_parameter|target_medium_oracle`. Choose the highest-leverage medium before building; calibrate contrast/lighting explicitly when rendering, and self-check against your `8+/10` rubric pre-handoff.
 - 😈 **Red-Team:** Check Step 2B withdrawal/supersession at $t$, binding law vs guideline, stubs. Run `2-Stage FP Filter`, prune `node_a_id <-> node_b_id`, run **3-Fold Gap Check** (gaps, skipped Qs, contradictions).
 
 **D1-D7:** **D1 Baseline** (state, metrics) | **D2 Target** (objective & experienced norms) | **D3 Constraints** (physical, cognitive, legal, safety limits) | **D4 Failure modes** (breaking points, early warnings) | **D5 Dynamics** (coupled shifts, side effects) | **D6 Budget** (time, capacity, cost) | **D7 Reversibility** (one-way steps, sequence, rollback).

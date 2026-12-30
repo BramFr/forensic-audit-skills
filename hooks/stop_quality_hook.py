@@ -366,6 +366,10 @@ def main() -> None:
         _emit_stop_allow(payload if isinstance(payload, dict) else None, argv)
 
     failures: list[str] = []
+    rg_ph = ""
+    rg_msg: str | None = None
+    vg_ph = ""
+    vg_msg: str | None = None
     proj_root: Path | None = None
     cwd_path = hs.resolve_cwd(payload)
     sid = hs.session_id(payload)
@@ -375,6 +379,17 @@ def main() -> None:
             failures.extend(_run_checks(proj_root))
         extra = [proj_root] if (proj_root is not None and proj_root != cwd_path) else []
         failures.extend(_check_verification_ledger(cwd_path, sid, extra_roots=extra, payload=payload))
+        if hs.extract_last_user_input(payload):
+            try:
+                import _research_gate as rg
+                rg_msg, rg_ph = rg.peek_stop_gate(payload, cwd_path)
+                if rg_msg:
+                    failures.append(rg_msg)
+                vg_msg, vg_ph = rg.peek_visual_gate(payload, cwd_path)
+                if vg_msg:
+                    failures.append(vg_msg)
+            except Exception as exc:
+                print(f"[WARN] research_gate Stop skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
     except Exception as exc:
         print(f"[ERROR] stop_quality_hook failed open: {type(exc).__name__}: {exc}", file=sys.stderr)
         _emit_stop_allow(payload, argv)
@@ -383,13 +398,13 @@ def main() -> None:
         _emit_stop_allow(payload, argv)
 
     full_reason = " | ".join(failures)
-    # Prioritize verification/judge failures ahead of verbose docs/pytest output so [:500] never drops STALE/sub_conv_id.
-    ledger_fails = [f for f in failures if f.startswith(("Unjudged edit(s)", "Structural verification error:"))]
-    other_fails = [f for f in failures if f not in ledger_fails]
-    if ledger_fails and other_fails:
-        led_part = " | ".join(ledger_fails)[:260]
-        rem = max(0, 500 - len(led_part) - 3)
-        reason = f"{led_part} | {' | '.join(other_fails)[:rem]}" if rem > 0 else led_part
+    # Prioritize verification/judge + Research/Visual Gate failures ahead of verbose docs/pytest output so [:500] never drops them.
+    prio_fails = [f for f in failures if f.startswith(("Unjudged edit(s)", "Structural verification error:", "Research Gate:", "Visual Gate:"))]
+    other_fails = [f for f in failures if f not in prio_fails]
+    if prio_fails and other_fails:
+        prio_part = " | ".join(prio_fails)[:360]
+        rem = max(0, 500 - len(prio_part) - 3)
+        reason = f"{prio_part} | {' | '.join(other_fails)[:rem]}" if rem > 0 else prio_part
     else:
         reason = full_reason[:500]
     harness = hs.detect_harness(payload, argv)
@@ -401,6 +416,18 @@ def main() -> None:
             _emit_stop_allow(payload, argv)
     except Exception as exc:
         print(f"[WARN] stop_quality_hook retry-cap error: {type(exc).__name__}: {exc}", file=sys.stderr)
+    if rg_msg and "Research Gate:" in reason:
+        try:
+            import _research_gate as rg
+            rg.mark_stop_nudged(payload, cwd_path, rg_ph)
+        except Exception as exc:
+            print(f"[WARN] research_gate mark_stop_nudged skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
+    if vg_msg and "Visual Gate:" in reason:
+        try:
+            import _research_gate as rg
+            rg.mark_visual_nudged(payload, cwd_path, vg_ph)
+        except Exception as exc:
+            print(f"[WARN] visual_gate mark_visual_nudged skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     if harness == "copilot":
         print(json.dumps({"decision": "block", "reason": reason}, ensure_ascii=False))

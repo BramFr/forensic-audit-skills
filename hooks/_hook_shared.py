@@ -182,6 +182,22 @@ def session_id(payload: dict) -> str:
     return "default"
 
 
+def root_session_id(payload: dict) -> str:
+    for key in ("rootConversationId", "root_conversation_id"):
+        val = payload.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    return session_id(payload)
+
+
+def extract_last_user_input(payload: dict) -> str:
+    for key in ("lastUserInput", "last_user_input"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def iter_strings(obj):
     if isinstance(obj, str):
         yield obj
@@ -409,10 +425,22 @@ def ledger_dir(cwd: Path) -> Path:
     root = resolve_state_root(cwd)
     hdir = root / ".harness"
     sdir = hdir / "state"
+    if has_symlink_ancestor(sdir, stop_at=root):
+        raise RuntimeError(f"Refusing to use symlink/reparse harness path: {sdir}")
     sdir.mkdir(parents=True, exist_ok=True)
     gi = hdir / ".gitignore"
+    if is_symlink_or_reparse(gi):
+        raise RuntimeError(f"Refusing to write symlink/reparse gitignore: {gi}")
     if not gi.is_file():
-        gi.write_text("*\n", encoding="utf-8")
+        try:
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+            fd = os.open(str(gi), flags)
+            try:
+                os.write(fd, b"*\n")
+            finally:
+                os.close(fd)
+        except FileExistsError:
+            pass
     if os.name != "nt":
         try:
             os.chmod(sdir, 0o700)
@@ -444,6 +472,22 @@ def is_symlink_or_reparse(path: Path) -> bool:
         return True
     attrs = getattr(st, "st_file_attributes", 0)
     return bool(attrs & 0x0400)
+
+
+def has_symlink_ancestor(path: Path, stop_at: Path | None = None) -> bool:
+    """Return True if path or any parent up to stop_at (inclusive of path, exclusive of stop_at) is a symlink/junction."""
+    cur = Path(os.path.abspath(str(path)))
+    stop_norm = os.path.normcase(os.path.abspath(str(stop_at))) if stop_at is not None else None
+    for _ in range(16):
+        if is_symlink_or_reparse(cur):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        if stop_norm is not None and os.path.normcase(str(parent)) == stop_norm:
+            break
+        cur = parent
+    return False
 
 
 def sanitize_basename(name: str) -> str:
@@ -507,7 +551,11 @@ def atomic_write_json(path: Path, data: dict) -> None:
 @contextlib.contextmanager
 def file_lock(lock_path: Path):
     import sys as _sys
-    if is_symlink_or_reparse(lock_path) or is_symlink_or_reparse(lock_path.parent):
+    if lock_path.parent.name.lower() == "state" and lock_path.parent.parent.name.lower() == ".harness":
+        stop_root: Path | None = lock_path.parent.parent.parent
+    else:
+        stop_root = lock_path.parent
+    if has_symlink_ancestor(lock_path, stop_at=stop_root):
         raise RuntimeError(f"Refusing to lock symlink/reparse path: {lock_path}")
     fh = None
     locked_mode = ""
@@ -622,7 +670,7 @@ def find_matching_ledgers(
         except OSError:
             continue
         for fp in files:
-            if fp.name.startswith(("stop_retry_", "hints_")):
+            if fp.name.startswith(("stop_retry_", "hints_", "research_")):
                 continue
             rp_file = fp.resolve()
             if rp_file in seen_files:

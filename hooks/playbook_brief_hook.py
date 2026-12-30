@@ -239,15 +239,23 @@ def main() -> None:
     except Exception:
         parsed_in = None
     budget_warn: str | None = None
+    research_msg: str | None = None
     if not is_copilot and not is_claude:
         _sync_project_gemini_md(parsed_in, argv)
         ev_ss = str((parsed_in or {}).get("hookEventName") or (parsed_in or {}).get("hook_event_name") or "").strip().lower()
         if ev_ss == "sessionstart" or (not ev_ss and "--session-start" in argv):
             if isinstance(parsed_in, dict):
                 budget_warn = _customization_budget_warning(hs.resolve_cwd(parsed_in))
+        elif (ev_ss == "preinvocation" or (not ev_ss and "--session-start" not in argv)) and isinstance(parsed_in, dict):
+            try:
+                import _research_gate as rg
+                research_msg = rg.maybe_pre_invocation_message(parsed_in, hs.resolve_cwd(parsed_in))
+            except Exception as exc:
+                print(f"[WARN] research_gate PreInvocation skipped: {exc}", file=sys.stderr)
+    advisories = [m for m in (budget_warn, research_msg) if m]
     if tool is None:
-        if budget_warn:
-            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": budget_warn}}]}, ensure_ascii=False))
+        if advisories:
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": m}} for m in advisories]}, ensure_ascii=False))
         else:
             print("{}")
         return
@@ -269,20 +277,23 @@ def main() -> None:
             runpy.run_path(str(tool), run_name="__main__")
     except Exception as exc:
         print(f"[WARN] hook wrapper error: {exc}", file=sys.stderr)
-        print("{}")
+        if advisories:
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": m}} for m in advisories]}, ensure_ascii=False))
+        else:
+            print("{}")
         return
     finally:
         sys.stdin, sys.argv = orig_stdin, orig_argv
 
     out_txt = buf.getvalue().strip()
     if not out_txt:
-        if budget_warn:
-            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": budget_warn}}]}, ensure_ascii=False))
+        if advisories:
+            print(json.dumps({"injectSteps": [{"systemMessage": {"systemMessage": m}} for m in advisories]}, ensure_ascii=False))
         else:
             print("{}")
         return
     if not is_copilot and not is_claude:
-        if budget_warn:
+        if advisories:
             try:
                 parsed_agy = json.loads(out_txt)
             except Exception:
@@ -290,7 +301,8 @@ def main() -> None:
             if not isinstance(parsed_agy, dict):
                 parsed_agy = {}
             steps_agy = parsed_agy.get("injectSteps") if isinstance(parsed_agy.get("injectSteps"), list) else []
-            steps_agy.append({"systemMessage": {"systemMessage": budget_warn}})
+            for m in advisories:
+                steps_agy.append({"systemMessage": {"systemMessage": m}})
             parsed_agy["injectSteps"] = steps_agy
             print(json.dumps(parsed_agy, ensure_ascii=False))
             return

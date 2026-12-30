@@ -793,6 +793,14 @@ def check_pre_tool_use(payload: dict, harness: str = "antigravity", agy_runtime:
         return judge_err
 
     cmds = hs.extract_shell_commands(payload)
+    if hs.extract_last_user_input(payload):
+        try:
+            import _research_gate as rg
+            if rg_err := rg.check_pre_tool_use(payload, cwd, tool_low, cmds):
+                return rg_err
+        except Exception as exc:
+            print(f"[WARN] research_gate PreToolUse failed open: {type(exc).__name__}: {exc}", file=sys.stderr)
+
     is_view_editor = tool_low == "str_replace_editor" and any(c.strip().lower() in ("view", "view_range") for c in cmds)
     if (tool_low in hs._MUTATION_TOOLS and not is_view_editor) or (not tool_low and hs.extract_path_strings(payload)):
         paths = [rp for rp in hs.resolve_target_paths(payload, cwd) if not hs.is_harness_path(rp)]
@@ -844,6 +852,25 @@ def _handle_pre_tool_use(payload: dict, harness: str, agy_runtime: bool) -> None
 
 def _handle_post_tool_use(payload: dict, harness: str) -> None:
     tool_low = hs.extract_tool_name(payload).lower()
+    _maybe_rg = tool_low in (
+        "search_website", "mcp_web-search_search_website", "mcp_web_search_search_website",
+        "websearch", "web_search", "search_web",
+    )
+    if tool_low == "call_mcp_tool":
+        _mc_args = _extract_tool_args(payload)
+        _srv = str(_arg_ci(_mc_args, "ServerName", "server_name", "server") or "").strip().lower()
+        _tn = str(_arg_ci(_mc_args, "ToolName", "tool_name", "tool") or "").strip().lower()
+        _maybe_rg = _srv in ("web-search", "web_search") and _tn == "search_website"
+    if _maybe_rg:
+        try:
+            import _research_gate as rg
+            if rg.is_research_tool_call(payload, tool_low, _has_web_search_mcp):
+                rg.record_post_tool_use(payload, hs.resolve_cwd(payload))
+                print("{}")
+                sys.exit(0)
+        except Exception as exc:
+            print(f"[WARN] research_gate PostToolUse skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
+
     if tool_low == "invoke_subagent":
         args = _extract_tool_args(payload)
         tname = _arg_ci(args, "TypeName", "type_name")
@@ -886,6 +913,21 @@ def _handle_post_tool_use(payload: dict, harness: str) -> None:
     if (tool_low == "str_replace_editor" and any(c.strip().lower() in ("view", "view_range") for c in hs.extract_shell_commands(payload))) or (
         tool_low and tool_low not in hs._MUTATION_TOOLS
     ):
+        if tool_low == "ask_question" and not payload.get("error") and not payload.get("isError"):
+            if str(payload.get("status") or "").strip().upper() not in ("ERROR", "FAILED"):
+                try:
+                    import _research_gate as rg
+                    rg.record_ask_question(payload, hs.resolve_cwd(payload))
+                except Exception as exc:
+                    print(f"[WARN] clarify_gate PostToolUse skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
+        elif tool_low in ("read_file", "view_file", "read") and not payload.get("error"):
+            _img_paths = hs.extract_path_strings(payload)
+            if any(Path(p).suffix.lower() in (".png", ".jpg", ".jpeg", ".webp") for p in _img_paths):
+                try:
+                    import _research_gate as rg
+                    rg.record_visual_event(payload, hs.resolve_cwd(payload), "checked")
+                except Exception as exc:
+                    print(f"[WARN] visual_gate read skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
         print("{}")
         sys.exit(0)
 
@@ -894,6 +936,12 @@ def _handle_post_tool_use(payload: dict, harness: str) -> None:
     if not paths:
         print("{}")
         sys.exit(0)
+    if not payload.get("error") and any(rp.suffix.lower() in (".html", ".htm", ".svg") for rp in paths):
+        try:
+            import _research_gate as rg
+            rg.record_visual_event(payload, cwd, "dirty")
+        except Exception as exc:
+            print(f"[WARN] visual_gate write skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
 
     art_root: Path | None = None
     if isinstance(raw_art := payload.get("artifactDirectoryPath"), str) and raw_art.strip():
