@@ -20,6 +20,11 @@ import _hook_shared as hs  # noqa: E402
 _SUB_CONV_RE = re.compile(r'"conversationId"\s*:\s*"([^"]+)"')
 _SENDER_TOKEN_RE = re.compile(r"\bsender=([^\s]+)")
 _TRAILING_TAG_RE = re.compile(r"\s*</SYSTEM_MESSAGE>\s*\Z")
+_OPEN_SYSTEM_MSG_RE = re.compile(r"(?m)^<SYSTEM_MESSAGE>\r?$")
+_AGY_SYSTEM_MSG_PREAMBLE = (
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. "
+    "It is provided by the system as important information to pay attention to."
+)
 _MAX_SCAN_WINDOW = 32
 _MAX_GIT_HASH_BYTES = 64 * 1024 * 1024
 _HASH_CHUNK_BYTES = 64 * 1024
@@ -231,13 +236,19 @@ def _read_full_step_content(transcript_path: Path, step_index: int) -> str | Non
 
 
 def _parse_system_message_envelope(content: str) -> tuple[str, str] | None:
-    """Parse strictly the first [Message] header line after <SYSTEM_MESSAGE>; never match body lines."""
+    """Parse strictly the first [Message] header line after a standalone <SYSTEM_MESSAGE> line."""
     if not isinstance(content, str):
         return None
-    idx = content.find("<SYSTEM_MESSAGE>")
-    if idx < 0:
+    m_open = _OPEN_SYSTEM_MSG_RE.search(content)
+    if not m_open:
         return None
-    after = content[idx + len("<SYSTEM_MESSAGE>"):].lstrip("\r\n")
+    preamble = content[:m_open.start()].strip()
+    if preamble and preamble != _AGY_SYSTEM_MSG_PREAMBLE:
+        return None
+    after = content[m_open.end():]
+    if not after.startswith("\n"):
+        return None
+    after = after[1:]  # _OPEN_SYSTEM_MSG_RE already consumed any \r before \n
     header_line, sep, rest = after.partition("\n")
     header_line = header_line.rstrip("\r")
     if not header_line.startswith("[Message] ") or "content=" not in header_line:

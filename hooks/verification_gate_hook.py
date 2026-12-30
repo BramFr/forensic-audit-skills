@@ -31,10 +31,14 @@ _EXPLICIT_VERDICT_RE = re.compile(
     r"(?im)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:\*\*|__|`)?(?:(?:blind\s+mcp\s+(?:fresh\s+)?judge|final|overall|wave\s*\d+|re-?audit)\s+)*verdict(?:\*\*|__|`)?\s*[:=-]\s*(?:[*_`]+\s*)*(PASS|FAIL)\b"
 )
 _LINE_VERDICT_RE = re.compile(
-    r"(?im)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:[*_`]+)?(PASS|FAIL)(?:[*_`]+)?(?:\s*[:—.(]|$)"
+    r"(?m)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:[*_`]+)?(PASS|FAIL)(?:[*_`]+)?(?:\s*[:—.(]|$)"
 )
-_FAIL_GUARD_RE = re.compile(r"(?im)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:[*_`]+)?(?:FAIL|CONDITIONAL(?:[\s_]+)PASS)\b")
-_CONDITIONAL_VERDICT_RE = re.compile(r"(?im)\bverdict(?:\*\*|__|`)?\s*[:=-][^\n]*\bCONDITIONAL(?:[\s_]+)PASS\b")
+_FAIL_GUARD_RE = re.compile(
+    r"(?m)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:[*_`]+)?(?:FAIL(?:[*_`]*\s*(?:[:—–.(]|-\s)|[*_`]*[ \t]*$)|(?i:CONDITIONAL(?:[\s_]+)PASS)\b)"
+)
+_CONDITIONAL_VERDICT_RE = re.compile(
+    r"(?im)^\s*(?:[-*#+]+\s+|\d+[.)]\s+)*(?:\*\*|__|`)?(?:(?:blind\s+mcp\s+(?:fresh\s+)?judge|final|overall|wave\s*\d+|re-?audit)\s+)*verdict(?:\*\*|__|`)?\s*[:=-]\s*(?:[*_`]+\s*)*CONDITIONAL(?:[\s_]+)PASS\b"
+)
 _ANY_VERDICT_HDR_RE = re.compile(r"(?im)\bverdict(?:\*\*|__|`)?\s*[:=-]")
 _GH_ROOT_FLAGS = frozenset({"-R", "--repo"})
 _GH_PR_FLAGS = frozenset({"-R", "--repo", "-B", "--base", "-H", "--head", "-b", "--body", "-t", "--title", "-F", "--body-file"})
